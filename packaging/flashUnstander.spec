@@ -23,6 +23,15 @@ analysis = Analysis(
     hiddenimports=["PySide6.QtQuick", "keyring.backends.Windows"],
 )
 archive = PYZ(analysis.pure)
+
+
+def is_runtime_asset(entry):
+    destination = entry[0].replace("\\", "/").lower()
+    return not (destination.startswith("pyside6/") and any(
+        part in destination for part in ("webengine", "webview", "pdf")
+    ))
+
+
 # Python's base environment and Qt can ship different MSVC runtime builds.
 # Windows reuses already-loaded DLLs by basename, so use Qt's copy at the
 # bundle root as well as in PySide6 before a Python extension loads it.
@@ -34,7 +43,7 @@ qt_runtime = {
 }
 runtime = [
     (destination, str(qt_runtime.get(destination.lower(), original)), kind)
-    for destination, original, kind in analysis.binaries
+    for destination, original, kind in filter(is_runtime_asset, analysis.binaries)
 ]
 root_destinations = {destination.lower() for destination, _, _ in runtime}
 runtime.extend(
@@ -46,7 +55,7 @@ program = EXE(
     archive,
     analysis.scripts,
     runtime,
-    analysis.datas,
+    list(filter(is_runtime_asset, analysis.datas)),
     name="flashUnstander",
     console=False,
     upx=False,

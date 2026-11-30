@@ -14,7 +14,7 @@
 
 星系布局和交互在 `control_ball.py`。`orbit.py` 计算轨道，`closeup.py` 计算近景摄影机，`gpu_spheres.py` 连接 Qt Quick 场景。纹理生成和缓存分别位于 `cosmic.py`、`earth_material.py`、`ring_material.py` 和 `texture_cache.py`。
 
-修改球体着色器 `sphere.frag` 后，在仓库根目录用同一套 Qt 工具更新运行时使用的 `sphere.frag.qsb`。
+应用运行和打包使用 PySide6 Essentials。修改 `sphere.frag` 时，用与运行时版本相同的 PySide6 Addons 中的 `qsb.exe` 更新 `sphere.frag.qsb`。着色器源文件未改动时，可直接使用仓库内已编译的 `sphere.frag.qsb`。
 
 ```powershell
 .\.venv\Lib\site-packages\PySide6\qsb.exe --glsl "100 es,120,150" --hlsl 50 --msl 12 -o src/flashunstander/qml/sphere.frag.qsb src/flashunstander/qml/sphere.frag

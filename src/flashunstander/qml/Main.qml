@@ -122,6 +122,8 @@ ApplicationWindow {
 
     FileDialog {
         id: imageDialog
+        objectName: "chatImageDialog"
+        options: FileDialog.DontUseNativeDialog
         title: "选择图片"
         nameFilters: ["图片 (*.png *.jpg *.jpeg *.webp *.gif)"]
         onAccepted: window.imagePath = selectedFile.toString()

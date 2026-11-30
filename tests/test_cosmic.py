@@ -146,6 +146,21 @@ def test_near_earth_map_adds_geography_and_cloud_detail_beyond_resampling():
     assert all(np.count_nonzero(delta[..., channel] > 2) > 100 for channel in (0, 1, 2))
 
 
+def test_earth_edge_sharpening_wraps_longitude_and_crosses_bake_strips():
+    from flashunstander.earth_material import sharpen_earth_edges
+
+    color = np.full((12, 24, 3), 120, dtype=np.uint8)
+    color[4:8, :4] = 158
+    elevation = np.full(color.shape[:2], .5, dtype=np.float32)
+    edges = sharpen_earth_edges(color, elevation, 5)
+    assert edges[4, 0, 0] > color[4, 0, 0] and edges[4, -1, 0] < color[4, -1, 0]
+    np.testing.assert_array_equal(edges, sharpen_earth_edges(color, elevation, 12))
+    np.testing.assert_array_equal(
+        np.roll(edges, 3, axis=1),
+        sharpen_earth_edges(np.roll(color, 3, axis=1), elevation, 5),
+    )
+
+
 def test_rock_impacts_and_relief_are_stable_across_strips():
     from flashunstander.terrain import impact_catalog, rock_tile, terrain_slopes
 
@@ -162,6 +177,45 @@ def test_rock_impacts_and_relief_are_stable_across_strips():
     assert np.count_nonzero(elevation - uncratered > .01) > 25
     assert terrain_slopes(elevation)[..., :2].std() > 8
 
+
+def test_spherical_fbm_modes_agree_at_the_seam_and_poles():
+    from flashunstander.terrain_noise import spherical_fbm
+
+    longitude = np.linspace(0, 1, 33, dtype=np.float32)[None, :]
+    latitude = np.linspace(0, 1, 21, dtype=np.float32)[:, None]
+    results = []
+    for mode in ("value-fbm", "simplex-fbm"):
+        samples = spherical_fbm(longitude, latitude, 7, mode, frequency=9.)
+        assert samples.std() > .08
+        np.testing.assert_array_equal(samples[:, 0], samples[:, -1])
+        assert np.ptp(samples[0]) < .0001 and np.ptp(samples[-1]) < .0001
+        np.testing.assert_array_equal(
+            samples[6:13], spherical_fbm(longitude, latitude[6:13], 7, mode, frequency=9.)
+        )
+        results.append(samples)
+    assert np.mean(abs(results[0] - results[1])) > .1
+
+
+def test_drainage_links_depressions_to_the_sea_across_the_map_seam():
+    from flashunstander.drainage import drainage_graph
+
+    elevation = np.full((9, 18), .7, dtype=np.float32)
+    elevation[4, -1] = .54
+    elevation[4, 0] = .4
+    ocean = elevation < .5
+    downstream, flow = drainage_graph(elevation, ocean, (~ocean).astype(np.float32))
+    assert downstream[4, -1] == 4*18
+    assert flow[4, 0] == elevation.size - 1
+    for origin in range(elevation.size):
+        position = origin
+        for _ in range(elevation.size):
+            target = downstream.flat[position]
+            if target == -1:
+                assert ocean.flat[position]
+                break
+            position = target
+        else:
+            pytest.fail("drainage graph contains a cycle")
 def test_earth_weather_clock_stays_periodic_after_long_runs():
     from flashunstander.earth_material import earth_weather_phases
 

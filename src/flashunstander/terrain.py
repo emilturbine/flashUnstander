@@ -4,6 +4,7 @@ import numpy as np
 
 from .cosmic import _smooth
 from .earth_material import _mix, _noise
+from .terrain_noise import spherical_fbm
 
 
 def terrain_slopes(elevation):
@@ -34,7 +35,7 @@ def impact_catalog(seed):
     return sorted(catalog, key=lambda impact: -impact[2])
 
 
-def rock_tile(seed, height, start, stop, impacts):
+def rock_tile(seed, height, start, stop, impacts, *, noise_mode="legacy"):
     width = height * 2
     u = (np.arange(width, dtype=np.float32) + .5)/width
     v = (np.arange(start, stop, dtype=np.float32) + .5)/height
@@ -42,12 +43,19 @@ def rock_tile(seed, height, start, stop, impacts):
     broad = _noise(u[None, :], v[:, None], 13, rng)
     ridges = _noise(u[None, :] + .034*broad, v[:, None], 39, rng)
     grain = _noise(u[None, :], v[:, None] + .012*ridges, 119, rng)
-    elevation = .25*broad + .11*ridges + .029*grain
+    polar_fade = _smooth(3*np.cos(np.pi*(v - .5)))[:, None]
+    elevation = .25*broad + .11*ridges + .029*grain*polar_fade
+    if noise_mode != "legacy":
+        fbm = spherical_fbm(u[None, :], v[:, None], seed, noise_mode, frequency=8.)
+        elevation = .18 + .25*fbm + .029*grain*polar_fade
     slow = _noise(u[None, :] + .04*broad, v[:, None], 5, rng)
     mineral = _smooth(.66*slow + .24*broad + .10*ridges)
     albedo = _mix((116, 76, 58), (205, 149, 109), mineral)
     albedo *= rng.uniform(.87, 1.13, 3).astype(np.float32)
-    pigment = .12*(broad - .5) + .09*(ridges - .5) + .072*(grain - .5)
+    chips = _noise(u[None, :] + .006*grain, v[:, None] + .004*ridges, 237, rng) - .5
+    chips *= polar_fade
+    elevation += .010*chips
+    pigment = .12*(broad - .5) + .09*(ridges - .5) + .072*(grain - .5)*polar_fade + .11*chips
 
     for longitude, latitude, size, shape, age, angle, fresh in impacts:
         dy = (v - latitude)/size
@@ -62,17 +70,18 @@ def rock_tile(seed, height, start, stop, impacts):
         x, y = dx[columns][None, :], dy[rows][:, None]
         region = np.ix_(rows, columns)
         heading = np.arctan2(y, x)
+        rubble = chips[region]
         radius = np.hypot(x, y) / (1 + .068*np.cos(3*heading + angle)
-                                    + .036*np.sin(7*heading - angle))
+                                    + .036*np.sin(7*heading - angle) + .065*rubble)
         bowl = 1 - _smooth((radius - (.20 + .22*age)) / (.67 - .22*age))
-        crest = np.exp(-((radius - .91)/(.13 + .12*age))**2)
+        crest = np.exp(-((radius - .91)/(.115 + .135*age))**2)
         crest *= .70 + .30*np.cos(4*heading - angle)**2
         scale = np.sqrt(size/.025) * (1 - .56*age)
         excavation = (-.115*bowl + .056*crest)*scale
         # Later impacts partially overwrite the older relief at their floors.
         ground = elevation[region]
         elevation[region] = ground*(1 - .38*bowl) + .16*.38*bowl + excavation
-        pigment[region] += (.043*crest - .055*bowl)*scale
+        pigment[region] += ((.049 + .07*rubble)*crest - .055*bowl)*scale
         if fresh:
             debris = _smooth((radius - .91)*13) * (1 - _smooth((radius - 1.06)*2.2))
             pigment[region] += .085*debris*(.45 + .55*np.cos(9*heading + angle)**2)*scale

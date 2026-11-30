@@ -1,5 +1,6 @@
 """Experimental Qt Quick rendering layer for planet surfaces."""
 from functools import lru_cache
+from os import environ
 from pathlib import Path
 
 import numpy as np
@@ -8,14 +9,18 @@ from PySide6.QtGui import QColor, QImage
 from PySide6.QtQuick import QQuickImageProvider, QQuickView, QSGRendererInterface
 
 from .cosmic import _generate_albedo
-from .earth_material import earth_tile, refine_earth_tile
+from .drainage import river_masks
+from .earth_material import earth_tile, refine_earth_tile, sharpen_earth_edges
 from .terrain import impact_catalog, rock_tile, terrain_slopes
+from .terrain_noise import NOISE_MODES
 from .texture_cache import DetailTextureCache
 
 
 DETAIL_TEXTURE_HEIGHT = 1152
 TERRAIN_TEXTURE_HEIGHT = 1536
-EARTH_TEXTURE_REVISION = 2
+EARTH_TEXTURE_REVISION = 4
+ROCK_TEXTURE_REVISION = 1
+EARTH_DRAINAGE_REVISION = 1
 TEXTURE_STRIP_ROWS = 96
 
 
@@ -43,7 +48,7 @@ def _double_latitudes(field, start, stop):
 
 
 @lru_cache(maxsize=2)
-def _earth_textures(seed):
+def _earth_textures(seed, noise_mode="legacy"):
     height = TERRAIN_TEXTURE_HEIGHT
     broad_height = height // 2
     color = np.empty((broad_height, broad_height*2, 3), dtype=np.uint8)
@@ -51,11 +56,12 @@ def _earth_textures(seed):
     for start in range(0, broad_height, TEXTURE_STRIP_ROWS):
         stop = min(broad_height, start + TEXTURE_STRIP_ROWS)
         color[start:stop], weather[start:stop] = earth_tile(
-            seed, broad_height, start, stop, precise=True,
+            seed, broad_height, start, stop, precise=True, noise_mode=noise_mode,
         )
 
     # Continental geometry is low-frequency. Bake it once, then compute
     # shoreline, terrain and cloud detail at the full map resolution.
+    drainage = river_masks(weather[..., 0], height, seed) if noise_mode != "legacy" else None
     broad_color = _double_longitude(color)
     broad_weather = _double_longitude(weather)
     color = np.empty((height, height*2, 3), dtype=np.uint8)
@@ -63,24 +69,31 @@ def _earth_textures(seed):
     elevation = np.empty((height, height*2), dtype=np.float32)
     for start in range(0, height, TEXTURE_STRIP_ROWS):
         stop = min(height, start + TEXTURE_STRIP_ROWS)
+        water_edges = tuple(mask[start:stop] for mask in drainage) if drainage is not None else None
         color[start:stop], fields = refine_earth_tile(
             seed, height, start, _double_latitudes(broad_color, start, stop),
-            _double_latitudes(broad_weather, start, stop), precise=True,
+            _double_latitudes(broad_weather, start, stop), precise=True, water_edges=water_edges,
         )
         elevation[start:stop] = fields[..., 0]
         weather[start:stop] = np.rint(fields*255)
-    return _padded_texture(color), _padded_texture(weather), _padded_texture(terrain_slopes(elevation))
+    slopes = terrain_slopes(elevation)
+    if drainage is not None:
+        slopes[..., 2] = drainage[0]
+    color = sharpen_earth_edges(color, elevation, TEXTURE_STRIP_ROWS, drainage[0] if drainage else None)
+    return _padded_texture(color), _padded_texture(weather), _padded_texture(slopes)
 
 
 @lru_cache(maxsize=2)
-def _rock_textures(seed):
+def _rock_textures(seed, noise_mode="legacy"):
     height = TERRAIN_TEXTURE_HEIGHT
     color = np.empty((height, height*2, 3), dtype=np.uint8)
     elevation = np.empty((height, height*2), dtype=np.float32)
     impacts = impact_catalog(seed)
     for start in range(0, height, TEXTURE_STRIP_ROWS):
         stop = min(height, start + TEXTURE_STRIP_ROWS)
-        color[start:stop], elevation[start:stop] = rock_tile(seed, height, start, stop, impacts)
+        color[start:stop], elevation[start:stop] = rock_tile(
+            seed, height, start, stop, impacts, noise_mode=noise_mode,
+        )
     return _padded_texture(color), _padded_texture(terrain_slopes(elevation))
 
 
@@ -98,6 +111,8 @@ class SurfaceTextures(QQuickImageProvider):
     def __init__(self, cache=None):
         super().__init__(QQuickImageProvider.ImageType.Image)
         self._cache = DetailTextureCache() if cache is None else cache
+        noise_mode = environ.get("FLASHUNSTANDER_TERRAIN_NOISE", "simplex-fbm")
+        self._noise_mode = noise_mode if noise_mode in NOISE_MODES else "legacy"
 
     def requestImage(self, key, size, requested_size):
         kind, seed, _, *parts = key.split("/")
@@ -113,13 +128,19 @@ class SurfaceTextures(QQuickImageProvider):
         height = TERRAIN_TEXTURE_HEIGHT if kind in (1, 2) else DETAIL_TEXTURE_HEIGHT
         width = height * 2 + (height * 2 // 32) * 2
         material_seed = f"{seed}v{EARTH_TEXTURE_REVISION}" if kind == 1 else seed
+        if kind == 2:
+            material_seed = f"{seed}v{ROCK_TEXTURE_REVISION}"
+        if kind in (1, 2) and self._noise_mode != "legacy":
+            material_seed = f"{material_seed}~{self._noise_mode}"
+            if kind == 1:
+                material_seed = f"{material_seed}~drainage{EARTH_DRAINAGE_REVISION}"
         cache_key = (kind, material_seed, channel)
         saved = self._cache.load(owner, cache_key, width, height) if owner else None
         if saved is not None:
             return saved
         if kind in (1, 2):
-            maps = (dict(zip(("surface", "weather", "terrain"), _earth_textures(seed))) if kind == 1
-                    else dict(zip(("surface", "terrain"), _rock_textures(seed))))
+            maps = (dict(zip(("surface", "weather", "terrain"), _earth_textures(seed, self._noise_mode)))
+                    if kind == 1 else dict(zip(("surface", "terrain"), _rock_textures(seed, self._noise_mode))))
             if owner:
                 self._cache.store(owner, (((kind, material_seed, name), image) for name, image in maps.items()))
             return maps[channel]

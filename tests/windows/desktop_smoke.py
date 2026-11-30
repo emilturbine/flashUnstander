@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
-from PySide6.QtCore import QEvent, QPoint, QPointF, QSettings, Qt
+from PySide6.QtCore import QObject, QEvent, QMetaObject, QPoint, QPointF, QSettings, Qt
 from PySide6.QtGui import QMouseEvent
 from PySide6.QtQuick import QQuickItem
 import win32con
@@ -230,6 +230,12 @@ def main():
             check_launcher_stacking(app, ball, desktop)
             check_option_colors(last, last_bridge)
             check_scroll(app, last, last_bridge)
+            dialog = last.findChild(QObject, "chatImageDialog")
+            assert QMetaObject.invokeMethod(dialog, "open")
+            wait_for(app, lambda: dialog.property("visible"), "open the image picker")
+            QTest.qWait(150)
+            assert QMetaObject.invokeMethod(dialog, "close")
+            wait_for(app, lambda: not dialog.property("visible"), "close the image picker")
             original_color = last.property("color")
             last.setProperty("lightTheme", True)
             assert last.property("color") != original_color
@@ -266,7 +272,7 @@ def main():
                 details = [item for item in visual_children(last.contentItem())
                            if item.objectName() == "processDetails"]
                 assert details and all(not item.isVisible() for item in details)
-            print("Frameless controls, ball drag/hit test, hotkey routing, scrolling and four-window streaming passed.")
+            print("GPU launcher, image picker, hotkeys, scrolling and four-window streaming passed.")
         finally:
             desktop.close()
             runtime.shutdown()
