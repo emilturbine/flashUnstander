@@ -26,6 +26,7 @@ layout(std140, binding = 0) uniform Parameters {
     float stormOrigin;
     float weatherReady;
     float detailLevel;
+    float terrainReady;
     float materialKind;
     float surfaceReady;
     vec4 storm0;
@@ -34,6 +35,7 @@ layout(std140, binding = 0) uniform Parameters {
 };
 layout(binding = 1) uniform sampler2D surface;
 layout(binding = 2) uniform sampler2D weather;
+layout(binding = 3) uniform sampler2D terrain;
 
 vec2 sphereUv(vec2 xy, float z) {
     float localX = xy.x * cos(tilt) + xy.y * sin(tilt);
@@ -44,7 +46,7 @@ vec2 sphereUv(vec2 xy, float z) {
                 asin(clamp(localY, -1.0, 1.0)) / 3.1415927 + 0.5);
 }
 
-vec3 sampleWrapped(sampler2D image, vec2 unwrapped) {
+vec3 samplePeriodic(sampler2D image, vec2 unwrapped, float filterWidth) {
     // Wrap the sample, not its gradients. An atan branch cut must not select
     // a blurrier mip level than adjacent parts of the sphere.
     vec2 du = dFdx(unwrapped);
@@ -53,8 +55,12 @@ vec3 sampleWrapped(sampler2D image, vec2 unwrapped) {
     dv.x -= floor(dv.x + 0.5);
     const vec2 textureScale = vec2(16.0/17.0, 1.0);
     vec2 uv = vec2(fract(unwrapped.x) + 1.0/32.0, unwrapped.y) * textureScale;
-    vec2 filterScale = textureScale * mix(1.0, .88, detailLevel);
+    vec2 filterScale = textureScale * filterWidth;
     return textureGrad(image, uv, du * filterScale, dv * filterScale).rgb;
+}
+
+vec3 sampleWrapped(sampler2D image, vec2 unwrapped) {
+    return samplePeriodic(image, unwrapped, mix(1.0, .88, detailLevel));
 }
 
 vec2 weatherFlow(vec2 uv, float rotation, float phase, float altitude) {
@@ -150,18 +156,19 @@ float sphereCoverage(vec2 xy, float radial) {
     return 1.0 - dot(smoothstep(1.0-edge, 1.0+edge, distances), vec4(.25));
 }
 
-vec3 raisedTerrainNormal(vec3 sphereNormal, float elevation) {
-    // Recover the height gradient on the actual sphere tangent plane.
-    // Increasing elevation displaces the surface outward along sphereNormal.
-    vec3 dx = dFdx(sphereNormal);
-    vec3 dy = dFdy(sphereNormal);
-    vec3 xDual = cross(dy, sphereNormal);
-    vec3 yDual = cross(sphereNormal, dx);
-    float determinant = dot(dx, xDual);
-    vec3 surfaceGradient = (xDual*dFdx(elevation) + yDual*dFdy(elevation))
-                         * sign(determinant) / max(abs(determinant), .00000001);
-    float strength = .037 * smoothstep(.06, .24, sphereNormal.z);
-    return normalize(sphereNormal - strength * surfaceGradient);
+vec3 spinPole() {
+    return vec3(-sin(tilt)*cos(axialTip), cos(tilt)*cos(axialTip), sin(axialTip));
+}
+
+vec3 raisedTerrainNormal(vec3 normal, vec2 uv, float strength) {
+    vec2 slope = (255.0*samplePeriodic(terrain, uv, 1.18).rg - 128.0) / 127.0;
+    vec3 east = cross(spinPole(), normal);
+    float latitudeScale = length(east);
+    east /= max(latitudeScale, .001);
+    vec3 north = cross(normal, east);
+    float fade = terrainReady * smoothstep(.035, .21, normal.z)
+                              * smoothstep(.025, .17, latitudeScale);
+    return normalize(normal - strength*fade*(slope.x*east + slope.y*north));
 }
 
 vec3 ovalVortex(vec3 atmosphere, vec2 uv, vec2 center, vec2 size,
@@ -179,11 +186,60 @@ vec3 ovalVortex(vec3 atmosphere, vec2 uv, vec2 center, vec2 size,
     return mix(atmosphere, stormColor, mask * strength);
 }
 
-vec3 giantAtmosphere(vec2 uv, bool icy) {
+vec2 cloudShadowUv(vec3 normal) {
+    const float shellRadius = 1.018;
+    float towardLight = max(0.0, dot(normal, light));
+    float distance = sqrt(towardLight*towardLight + shellRadius*shellRadius - 1.0) - towardLight;
+    vec3 hit = (normal + distance*light) / shellRadius;
+    return sphereUv(hit.xy, hit.z);
+}
+
+float sharpCloudShadow(float density, float threshold) {
+    float edge = max(.035, .65*fwidth(density));
+    return smoothstep(threshold-edge, threshold+edge, density);
+}
+
+float iceVapor(vec2 uv) {
+    vec2 flow = weatherFlow(uv + vec2(.18, .012), -cirrusDrift + stormOrigin,
+                            -weatherEvolution, .7);
+    return sampleWrapped(surface, flow).b;
+}
+
+vec3 iceAtmosphere(vec2 uv, vec3 normal) {
+    float variety = fract(7.371 + 13.73*stormOrigin);
+    float activity = smoothstep(.18, .83, variety);
+    float lon = 6.2831853*uv.x - weatherDrift;
+    float phase = weatherEvolution + 2.4*stormOrigin;
+    vec2 flow = weatherFlow(uv, weatherDrift + stormOrigin, weatherEvolution, 0.0);
+    vec3 mist = sampleWrapped(surface, flow);
+    vec3 base = mix(vec3(.36, .62, .69), vec3(.26, .47, .69), activity);
+    vec3 color = mix(base, mist, .31 + .11*activity);
+
+    // Broad, irregular fronts fade along longitude instead of forming evenly spaced rings.
+    float polar = smoothstep(.77, .98, uv.y + .027*sin(lon + phase));
+    float front = (uv.y - .37 - .052*sin(lon + phase) - .025*cos(3.0*lon)) / (.083 + .037*variety);
+    float gap = smoothstep(.05, .77, .46 + .28*sin(lon - phase) + .22*cos(3.0*lon));
+    float belt = exp(-front*front) * gap * (.46 + .54*mist.g);
+    color += vec3(.10, .13, .12) * (polar*mix(.72, .28, activity) + .65*belt);
+
+    float vapor = iceVapor(uv);
+    float detail = mix(.44, 1.0, detailLevel);
+    float cover = smoothstep(.65, .83, vapor) * mix(.18, .48, activity) * detail;
+    float shadow = sharpCloudShadow(iceVapor(cloudShadowUv(normal)), .74);
+    color *= 1.0 - .18*shadow*activity*detail*smoothstep(0.0, .23, dot(normal, light));
+
+    vec2 center = vec2(.57 + stormOrigin + .083*sin(phase), .64 + .024*cos(phase));
+    float presence = activity * (.37 + .24*sin(phase + 1.1)) * detail;
+    color = ovalVortex(color, uv, center, vec2(.057, .064), phase, presence,
+                       vec3(.15, .31, .54), vec3(.59, .74, .88));
+    return mix(color, vec3(.75, .86, .96), cover);
+}
+
+vec3 giantAtmosphere(vec2 uv) {
     float longitude = 6.2831853 * uv.x;
     float wave = sin(3.0*longitude + weatherEvolution) + .46*sin(7.0*longitude - weatherEvolution);
-    float latitude = uv.y + (icy ? .005 : .011)*wave;
-    float profile = sin((icy ? 28.0 : 44.0) * latitude + .28*sin(19.0*latitude));
+    float latitude = uv.y + .011*wave;
+    float profile = sin(44.0 * latitude + .28*sin(19.0*latitude));
     float beltEdge = max(.12, .6*fwidth(profile));
     float belt = smoothstep(-.32-beltEdge, .34+beltEdge, profile);
     // Two full textures are sampled in opposite directions. Belt weights are
@@ -192,25 +248,11 @@ vec3 giantAtmosphere(vec2 uv, bool icy) {
     vec2 west = weatherFlow(vec2(uv.x, latitude), -cirrusDrift + stormOrigin, -weatherEvolution, .7);
     float boundary = 4.0*belt*(1.0-belt);
     float eddy = sin(8.0*longitude + 33.0*latitude - 2.0*weatherEvolution);
-    east.y += boundary*(icy ? .002 : .006)*eddy;
-    west.y -= boundary*(icy ? .002 : .005)*eddy;
+    east.y += boundary*.006*eddy;
+    west.y -= boundary*.005*eddy;
     vec3 eastCloud = sampleWrapped(surface, east);
     vec3 westCloud = sampleWrapped(surface, west);
     vec3 mixCloud = mix(eastCloud, westCloud, belt);
-
-    if (icy) {
-        vec3 dark = vec3(.19, .40, .63);
-        vec3 lightBelt = vec3(.50, .71, .84);
-        vec3 color = mix(mix(dark, lightBelt, .24 + .52*belt), mixCloud, .64);
-        float vapor = sampleWrapped(surface, west + vec2(.18, .012)).b;
-        float highCloud = smoothstep(.67, .84, vapor) * (.14+.16*boundary);
-        color = mix(color, vec3(.75, .86, .96), highCloud);
-        float phase = weatherEvolution + 2.4*stormOrigin;
-        vec2 center = vec2(.57 + stormOrigin + .083*sin(phase), .64+.024*cos(phase));
-        float presence = .55 + .30*sin(phase + 1.1);
-        return ovalVortex(color, uv, center, vec2(.057, .064), phase, presence,
-                          vec3(.15, .31, .54), vec3(.59, .74, .88));
-    }
 
     float longitudeDetail = 31.0*longitude + 64.0*latitude;
     float visibleDetail = 1.0 - smoothstep(.45, 2.15, fwidth(longitudeDetail));
@@ -230,27 +272,6 @@ vec3 giantAtmosphere(vec2 uv, bool icy) {
                      smallPresence, vec3(.57, .41, .30), vec3(.94, .83, .65));
 }
 
-vec2 impactRelief(vec2 uv, vec2 center, vec2 size) {
-    vec2 relative = wrappedOffset(uv, center) / size;
-    float radius = length(relative);
-    float bowl = -(1.0 - smoothstep(.14, .88, radius)) * .22;
-    float rimDistance = (radius - .88) / .135;
-    float rim = .12*exp(-rimDistance*rimDistance);
-    float rays = (1.0-smoothstep(.88, 1.54, radius)) * smoothstep(.72, 1.08, radius);
-    float heading = atan(relative.y, relative.x + .0000001);
-    rays *= .55 + .45*sin(11.0*heading + 3.0*radius);
-    return vec2(bowl + rim, rays);
-}
-
-vec2 rockyImpacts(vec2 uv) {
-    vec2 relief = impactRelief(uv, vec2(.21 + stormOrigin, .36), vec2(.041, .055));
-    relief += impactRelief(uv, vec2(.56 + stormOrigin, .57), vec2(.063, .082));
-    relief += impactRelief(uv, vec2(.72 + stormOrigin, .39), vec2(.025, .035));
-    relief += impactRelief(uv, vec2(.91 + stormOrigin, .67), vec2(.034, .045));
-    relief += impactRelief(uv, vec2(.39 + stormOrigin, .64), vec2(.023, .029));
-    return relief;
-}
-
 float ringHash(float index) {
     return fract(sin(index * 19.489 + ringSeed * .28791) * 43758.5468);
 }
@@ -258,6 +279,13 @@ float ringHash(float index) {
 float ringDensity(float radius, float pixel) {
     float width = ringPattern.y - ringPattern.x;
     float x = (radius - ringPattern.x) / width;
+    if (ringPattern.z < 1.5) {
+        // Integrate a thin band across the pixel so subpixel rings fade smoothly.
+        float footprint = max(pixel / width, .08);
+        float halfPixel = .5*footprint;
+        float overlap = min(1.0, x + halfPixel) - max(0.0, x - halfPixel);
+        return clamp(overlap / footprint, 0.0, 1.0) * mix(.61, .81, ringHash(46.0));
+    }
     float edge = clamp(.55 * pixel / width, .002, .12);
     float envelope = smoothstep(-edge, edge, x) * (1.0 - smoothstep(1.0-edge, 1.0+edge, x));
     float bands = ringPattern.z;
@@ -344,7 +372,8 @@ void main() {
     vec2 uv = sphereUv(xy, z);
     vec3 color = untexturedSurface(uv);
     if (surfaceReady > 0.0) {
-        vec3 material = materialKind > 2.5 ? giantAtmosphere(uv, materialKind > 3.5)
+        vec3 material = materialKind > 3.5 ? iceAtmosphere(uv, normal)
+                      : materialKind > 2.5 ? giantAtmosphere(uv)
                                           : sampleWrapped(surface, uv);
         color = mix(color, material, surfaceReady);
     }
@@ -374,14 +403,10 @@ void main() {
         float feather = max(.0006, 1.75 * fwidth(incidence));
         float daylight = smoothstep(-feather, feather, incidence);
         float diffuse = daylight * mix(.33, 1.0, pow(max(0.0, incidence), .72));
-        if (materialKind > 1.5 && materialKind < 2.5 && detailLevel > 0.0) {
-            vec2 impacts = rockyImpacts(uv);
-            float mineral = dot(color, vec3(.34, .52, .14));
-            float elevation = (.33*mineral + impacts.x) * detailLevel;
-            vec3 rockNormal = raisedTerrainNormal(normal, elevation);
-            float relief = clamp((dot(rockNormal, light) - incidence)*1.9, -.32, .30);
+        if (materialKind > 1.5 && materialKind < 2.5 && terrainReady > 0.0) {
+            vec3 rockNormal = raisedTerrainNormal(normal, uv, mix(.45, .88, detailLevel));
+            float relief = clamp((dot(rockNormal, light) - incidence)*1.20, -.26, .22);
             color *= 1.0 + relief * daylight;
-            color += vec3(.17, .127, .090) * impacts.y * detailLevel * daylight;
         }
         color *= mix(shadowLight, 1.055, diffuse);
         float litRim = mix(0.12, 1.0, smoothstep(-0.3, 0.2, incidence));
@@ -400,12 +425,11 @@ void main() {
                 float elevation = sampleWrapped(weather, uv).r;
                 float ocean = 1.0 - smoothstep(.462, .515, elevation);
                 float dryLand = smoothstep(.53, .62, elevation);
-                vec3 reliefNormal = raisedTerrainNormal(normal, elevation);
-                float reliefLight = clamp((dot(reliefNormal, light) - incidence)*1.65, -.28, .25);
+                vec3 reliefNormal = raisedTerrainNormal(normal, uv, mix(.36, .68, detailLevel));
+                float reliefLight = clamp((dot(reliefNormal, light) - incidence)*1.20, -.18, .16);
                 color *= 1.0 + reliefLight*dryLand*daylight*weatherReady;
-                vec2 shadowOffset = vec2(-light.x, light.y)*.012;
-                float shadow = lowerWeather(shellUv + shadowOffset);
-                float cloudShadow = smoothstep(.27, .67, shadow);
+                float shadow = lowerWeather(cloudShadowUv(normal));
+                float cloudShadow = sharpCloudShadow(shadow, .47);
                 color *= 1.0 - .27 * cloudShadow * daylight * weatherReady;
 
                 // Keep blue water in the diffuse pass; add directional glint
@@ -450,8 +474,8 @@ void main() {
             color += haze * pow(1.0 - z, 3.3) * litRim;
         }
 
-        if (ringPattern.y > ringPattern.x && ringPattern.z > 0.0) {
-            vec3 plane = vec3(-0.26, -0.91, 0.322);
+        vec3 plane = spinPole();
+        if (ringPattern.y > ringPattern.x && ringPattern.z > 0.0 && abs(plane.z) > .008) {
             float ringZ = -dot(plane.xy, xy) / plane.z;
             vec3 ring = vec3(xy, ringZ);
             float r = length(ring);

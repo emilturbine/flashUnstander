@@ -4,11 +4,13 @@ Coordinates are in planet radii, with +Y down the screen and +Z toward the
 observer. Only the static surface maps and view-space geometry are cached.
 """
 from functools import lru_cache
-from math import ceil, cos, pi, sin
+from math import asin, atan2, ceil, cos, pi, radians, sin, tau
 from random import Random
 
 import numpy as np
 from PySide6.QtGui import QImage
+
+from .orbit import MEAN_ORBIT_INCLINATION, MEAN_ORBIT_NODE
 
 
 def _smooth(x):
@@ -87,21 +89,47 @@ def _generate_albedo(kind, seed, height, *, gpu_texture=False, rows=None):
 
 _RING_NORMAL = (-.26, -.91, .322)
 RING_EXTENT = 1.83
+PLANET_SPIN_PERIODS = ((9.5, 12.), (10., 13.), (8., 10.), (9., 11.))
+
+
+@lru_cache(maxsize=128)
+def spin_period_for_conversation(conversation_id, kind):
+    return Random(f"spin-period:{conversation_id}").uniform(*PLANET_SPIN_PERIODS[kind - 1])
+
+
+@lru_cache(maxsize=128)
+def spin_axis_for_conversation(conversation_id):
+    """Stable view-space tilt and tip relative to the system's mean orbit."""
+    rng = Random(f"spin-axis:{conversation_id}")
+    if rng.random() < .01:
+        obliquity = radians(rng.uniform(86, 103))
+        azimuth = rng.uniform(-.22, .22) + rng.choice((0., pi))
+    else:
+        obliquity = radians(2 + 33*rng.random()**1.45)
+        azimuth = rng.uniform(0, tau)
+
+    plane_y, plane_z = sin(MEAN_ORBIT_INCLINATION), -cos(MEAN_ORBIT_INCLINATION)
+    lateral = sin(obliquity)
+    cross_track = lateral*sin(azimuth)
+    x = lateral*cos(azimuth)
+    y = plane_y*cos(obliquity) - plane_z*cross_track
+    z = plane_z*cos(obliquity) + plane_y*cross_track
+    return atan2(-x, y) + MEAN_ORBIT_NODE, asin(max(-1., min(1., z)))
 
 
 @lru_cache(maxsize=32)
-def _geometry(size, kind, ringed):
+def _geometry(size, kind, ringed, spin_axis=None):
     extent = RING_EXTENT if ringed else 1.
     axis = ((np.arange(size, dtype=np.float32) + .5) / size * 2 - 1) * extent
     x, y = np.meshgrid(axis, axis)
     radial = np.hypot(x, y)
     z = np.sqrt(np.maximum(0, 1 - radial**2))
     coverage = np.clip((1 - radial) * size / (2*extent) + .5, 0, 1)
-    tilt = (.13, -.21, .31, -.28, .20)[kind]
+    tilt, axial_tip = spin_axis if spin_axis is not None else (
+        (.13, -.21, .31, -.28, .20)[kind], -.328 if kind == 3 else .12,
+    )
     local_x = x * cos(tilt) + y * sin(tilt)
     local_y = y * cos(tilt) - x * sin(tilt)
-    # The gas giant's spin axis is perpendicular to its ring plane.
-    axial_tip = -.328 if kind == 3 else .12
     local_y, local_z = (local_y*cos(axial_tip) + z*sin(axial_tip),
                         z*cos(axial_tip) - local_y*sin(axial_tip))
     u = (np.arctan2(local_x, local_z) / (2*pi) + .5).astype(np.float32)
@@ -112,8 +140,8 @@ def _geometry(size, kind, ringed):
     return x, y, z, coverage, u, iy, np.minimum(iy+1, height-1), (row-iy).astype(np.float32)[..., None]
 
 
-def _rings(rgb, alpha, x, y, z, light, size, opacity, color):
-    nx, ny, nz = _RING_NORMAL
+def _rings(rgb, alpha, x, y, z, light, size, opacity, color, plane):
+    nx, ny, nz = plane
     ring_z = -(nx*x + ny*y) / nz
     distance = np.sqrt(x*x + y*y + ring_z*ring_z)
     edge = size / (2 * RING_EXTENT)
@@ -155,13 +183,14 @@ def ring_for_conversation(conversation_id):
     return 1., color
 
 
-def sphere(kind, radius, pixel_ratio, light, spin, seed=0, *, brightness=1., shadow_light=.36, ring=None):
+def sphere(kind, radius, pixel_ratio, light, spin, seed=0, *, brightness=1., shadow_light=.36,
+           ring=None, spin_axis=None):
     """Render a rotating textured sphere, including analytic limb coverage."""
     ringed = ring is not None and ring[0] > 0 and kind != 0
     extent = RING_EXTENT if ringed else 1.
     # Bucket resolutions to reuse geometry throughout the expansion animation.
     size = min(320, max(32, 16 * ceil(2 * radius * extent * pixel_ratio * 1.4 / 16)))
-    x, y, z, alpha, u, iy, jy, fy = _geometry(size, kind, ringed)
+    x, y, z, alpha, u, iy, jy, fy = _geometry(size, kind, ringed, spin_axis)
     texture = _albedo(kind, seed)
     column = ((u - spin / (2*pi)) % 1) * texture.shape[1]
     ix = column.astype(np.int32) % texture.shape[1]
@@ -184,7 +213,12 @@ def sphere(kind, radius, pixel_ratio, light, spin, seed=0, *, brightness=1., sha
         tint = (64, 137, 203) if kind in (1, 4) else (151, 93, 50)
         rgb += rim[..., None] * np.asarray(tint, dtype=np.float32)
         if ringed:
-            rgb, alpha = _rings(rgb, alpha, x, y, z, light, size, *ring)
+            plane = _RING_NORMAL
+            if spin_axis is not None:
+                tilt, tip = spin_axis
+                plane = (-sin(tilt)*cos(tip), cos(tilt)*cos(tip), sin(tip))
+            if abs(plane[2]) > .008:
+                rgb, alpha = _rings(rgb, alpha, x, y, z, light, size, *ring, plane)
     pixels = np.empty((size, size, 4), dtype=np.uint8)
     pixels[..., :3] = np.clip(rgb * brightness, 0, 255)
     pixels[..., 3] = alpha * 255

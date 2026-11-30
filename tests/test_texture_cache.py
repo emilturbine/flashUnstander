@@ -4,19 +4,23 @@ from flashunstander import gpu_spheres
 from flashunstander.texture_cache import DetailTextureCache
 
 
-def test_saved_detail_pair_is_reused_after_restart_and_deleted_with_planet(tmp_path, monkeypatch):
-    height = gpu_spheres.DETAIL_TEXTURE_HEIGHT
+def test_saved_earth_maps_are_reused_after_restart_and_deleted_with_planet(tmp_path, monkeypatch):
+    height = gpu_spheres.TERRAIN_TEXTURE_HEIGHT
     width = height * 2 + (height * 2 // 32) * 2
     terrain = QImage(width, height, QImage.Format.Format_RGB888)
     terrain.fill(QColor("#415687"))
     weather = QImage(width, height, QImage.Format.Format_RGB888)
     weather.fill(QColor("#8b390a"))
-    monkeypatch.setattr(gpu_spheres, "_earth_textures", lambda *_: (terrain, weather))
+    slopes = QImage(width, height, QImage.Format.Format_RGB888)
+    slopes.fill(QColor("#808000"))
+    monkeypatch.setattr(gpu_spheres, "_earth_textures", lambda *_: (terrain, weather, slopes))
 
     first = DetailTextureCache(tmp_path)
+    first.store("planet-a", (((1, 1, "surface"), weather),))
+    first._writer.submit(lambda: None).result()
     assert gpu_spheres.SurfaceTextures(first)._get_texture(1, 1, "surface", "planet-a") == terrain
     first._writer.shutdown(wait=True)
-    assert len(list(tmp_path.rglob("*.png"))) == 2
+    assert len(list(tmp_path.rglob("*.png"))) == 3
 
     def fail_if_baked(*args):
         raise AssertionError("A persisted texture should not be generated again")
@@ -26,6 +30,7 @@ def test_saved_detail_pair_is_reused_after_restart_and_deleted_with_planet(tmp_p
     provider = gpu_spheres.SurfaceTextures(second)
     assert provider._get_texture(1, 1, "surface", "planet-a").pixelColor(20, 12) == QColor("#415687")
     assert provider._get_texture(1, 1, "weather", "planet-a").pixelColor(20, 12) == QColor("#8b390a")
+    assert provider._get_texture(1, 1, "terrain", "planet-a").pixelColor(20, 12) == QColor("#808000")
     second.delete("planet-a")
     # A request that started just before deletion must not put the files back.
     second.store("planet-a", (((1, 1, "surface"), terrain),))

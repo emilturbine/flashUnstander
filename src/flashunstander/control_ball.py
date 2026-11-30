@@ -12,7 +12,10 @@ from .starfield import Starfield
 from .texture_cache import DetailTextureCache
 from .gpu_spheres import GpuSphereLayer
 from .closeup import CloseupCamera, flight_progress
-from .cosmic import RING_EXTENT, ring_for_conversation, sphere
+from .cosmic import (
+    RING_EXTENT, ring_for_conversation, sphere, spin_axis_for_conversation,
+    spin_period_for_conversation,
+)
 from .earth_material import earth_storm_motion, earth_storm_origin, earth_weather_phases
 from .ring_material import ring_profile_for_conversation
 from .orbit import (
@@ -670,14 +673,18 @@ class ControlBall(QPushButton):
                               self.height()+2*margin).contains(position):
                     continue
             kind = 0 if i < 0 else 1 + i % 4
-            spin = self._spin_time * (.055 if i < 0 else .16 + .022*(i % 4)) + kind
+            conversation_id = self.controls.conversationId(i) if i >= 0 else None
+            spin_rate = .055 if i < 0 else tau / spin_period_for_conversation(conversation_id, kind)
+            spin = self._spin_time * spin_rate + kind
+            tilt, axial_tip = axis = spin_axis_for_conversation(conversation_id) if i >= 0 else (.13, .12)
             p.setOpacity(opacity)
             if gpu_layer is None:
                 image, extent = sphere(kind, radius, self.devicePixelRatioF(), light, spin, i + 1,
-                                       brightness=brightness, shadow_light=shadow_light, ring=ring)
+                                       brightness=brightness, shadow_light=shadow_light, ring=ring,
+                                       spin_axis=axis)
                 p.drawImage(QRectF(x-extent, y-extent, 2*extent, 2*extent), image)
             else:
-                profile = ring_profile_for_conversation(self.controls.conversationId(i)) if ring else None
+                profile = ring_profile_for_conversation(conversation_id) if ring else None
                 factor = 2.45 if i < 0 else profile.extent if profile else 1.05 if kind == 1 else 1.
                 extent = radius * factor
                 lx, ly, lz = light
@@ -699,7 +706,7 @@ class ControlBall(QPushButton):
                 gpu_frame[i + 1] = dict(
                     px=position.x()-extent, py=position.y()-extent, diameter=2*extent, alpha=opacity,
                     depth=draw_order + 1, extent=factor, spin=spin % tau,
-                    tilt=(.13, -.21, .31, -.28, .20)[kind], axialTip=-.328 if kind == 3 else .12,
+                    tilt=tilt, axialTip=axial_tip,
                     selfLit=float(i < 0), lx=lx, ly=ly, lz=lz,
                     brightness=brightness, shadowLight=shadow_light,
                     rr=red/255, rg=green/255, rb=blue/255,
@@ -715,7 +722,7 @@ class ControlBall(QPushButton):
                 p.drawEllipse(QPointF(x, y), radius, radius)
             aurora_opacity = self.controls.planetAuroraOpacity(i) if i >= 0 else 0.
             if aurora_opacity > 0:
-                self._draw_aurora(p, x, y, radius, self.controls.conversationId(i), aurora_opacity)
+                self._draw_aurora(p, x, y, radius, conversation_id, aurora_opacity, axis)
             self.targets.append((position, screen_radius, i))
             if i == self.focused and e > .5:
                 pen = self._selection_pen()
@@ -757,7 +764,7 @@ class ControlBall(QPushButton):
         if gpu_layer is not None:
             gpu_layer.submit(gpu_frame, gpu_orbits)
 
-    def _draw_aurora(self, painter, x, y, radius, conversation_id, opacity):
+    def _draw_aurora(self, painter, x, y, radius, conversation_id, opacity, axis):
         rng = Random(conversation_id or "aurora")
         base_color, upper_color = rng.choice((
             ("#43ee86", "#8dffbe"), ("#39e99c", "#ed496b"),
@@ -766,9 +773,12 @@ class ControlBall(QPushButton):
         ))
         clock = self._spin_time
         segments = 64
-        # Magnetic pole leans toward the viewer. Each point is in planet radii.
-        tilt = .51
-        pole_y, pole_z = -cos(tilt), sin(tilt)
+        # Draw around the near pole, in planet radii.
+        tilt, tip = axis
+        if tip < 0:
+            tilt += tau/2
+            tip = -tip
+        pole_y, pole_z = cos(tip), sin(tip)
         points = []
         for i in range(segments + 1):
             angle = tau*i/segments
@@ -791,7 +801,7 @@ class ControlBall(QPushButton):
 
         painter.save()
         painter.translate(x, y)
-        painter.rotate(-18)
+        painter.rotate(degrees(tilt))
         painter.setOpacity(opacity)
         painter.setPen(Qt.PenStyle.NoPen)
         for segment, (left, right) in enumerate(zip(points, points[1:])):

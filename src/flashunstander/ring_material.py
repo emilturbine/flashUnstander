@@ -17,7 +17,7 @@ class RingProfile:
 
     @property
     def extent(self):
-        return self.outer + .045
+        return self.outer + (.11 if self.bands == 1 else .045)
 
 
 @lru_cache(maxsize=128)
@@ -26,6 +26,16 @@ def ring_profile_for_conversation(conversation_id):
         return None
     rng = Random(f"{conversation_id}:ring-structure")
     inner = rng.uniform(1.15, 1.46)
+    thin_rng = Random(f"{conversation_id}:thin-ring")
+    if thin_rng.random() < .10:
+        return RingProfile(
+            inner=inner,
+            outer=inner + thin_rng.uniform(.06, .15),
+            bands=1,
+            gaps=0,
+            seed=thin_rng.randrange(1, 4096),
+            reflectivity=thin_rng.uniform(.42, .86),
+        )
     width = rng.uniform(.36, .98)
     return RingProfile(
         inner=inner,

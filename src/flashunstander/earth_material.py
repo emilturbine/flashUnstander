@@ -63,7 +63,7 @@ def _noise(u, v, cells, rng):
     return top + (bottom - top) * fy
 
 
-def earth_tile(seed, height, start, stop):
+def earth_tile(seed, height, start, stop, *, precise=False):
     width = height * 2
     u = (np.arange(width, dtype=np.float32)[None, :] + .5) / width
     v = (np.arange(start, stop, dtype=np.float32)[:, None] + .5) / height
@@ -117,29 +117,40 @@ def earth_tile(seed, height, start, stop):
 
     distance = np.clip((shelf_height - .58)*2.8, 0, 1)
     mountain_noise = _noise(u + .06*broad, v, 14, rng)
-    range_height = _smooth((mountain_noise - .42)*2.6) * distance
+    inland = _smooth(distance*2.7)
+    range_height = _smooth((mountain_noise - .24)*1.65) * inland
     ridge_noise = _noise(u + .03*broad, v + .025*hills, 49, rng)
     ridge = 1 - abs(2*ridge_noise - 1)
     cut = 1 - abs(2*_noise(u + .011*hills, v + .019*texture, 113, rng) - 1)
     rugged = .62*ridge*ridge + .26*channels + .12*fine_coast
     erosion = _smooth((cut - .53)*2.2) * (.5 + .5*channels)
-    mountain = _smooth((range_height * (.52 + rugged) - .20) * 3.9)
-    relief = _smooth(.16*distance + .68*mountain + .13*hills + .10*rugged
-                     - .18*erosion*mountain)
-    relief *= _smooth(distance*5.2)
+    foothills = inland * (.30 + .33*hills + .24*rugged)
+    plateau = _smooth((mountain_noise + .27*broad - .51)*2.1) * inland
+    mountain = range_height * (.44 + .56*rugged)
+    relief = (.11*inland + .30*foothills + .44*mountain + .23*plateau
+              - .13*erosion*range_height)
     desert_belt = np.exp(-((polar - .38 - .13*broad) / .18)**2)
     aridity = _smooth(.86*desert_belt + .65*broad - .34*mountain)
     green = _mix((48, 89, 62), (106, 139, 77), _smooth(.5 + hills))
     ground = _mix(green, (181, 151, 105), aridity)
     rock = _mix((113, 104, 91), (171, 157, 140), _smooth(rugged))
-    ground = _mix(ground, rock, mountain)
-    ground *= (1 - .16*erosion*mountain + .11*coast_grain + .058*fine_coast)[..., None]
-    snow = _smooth((polar + .33*mountain + .12*broad - .81)*8)
-    ground = _mix(ground, (225, 230, 229), snow)
+    exposed_rock = _smooth((relief + .16*rugged + .09*aridity - .23)*2.6)
+    ground = _mix(ground, rock, .72*exposed_rock)
+    ground *= (1 - .08*erosion*range_height + .11*coast_grain + .058*fine_coast)[..., None]
+    snowline = .47 - .25*polar + .055*broad + .040*erosion
+    summit_snow = _smooth((relief - snowline) / .13)
+    snow_color = _mix((218, 230, 236), (245, 247, 246), _smooth(.58 + .65*rugged + hills))
+    ground = _mix(ground, snow_color, summit_snow)
     shore = land * (1 - _smooth((shelf_height - .58)*40))
     ground = _mix(ground, (205, 181, 132), .46*shore)
-    ice = _smooth((polar + .09*broad - .89)*12)
-    albedo = _mix(_mix(ocean, ground, land), (206, 222, 230), ice)
+    # Polar land stays bright, while broken pack ice fades into the ocean.
+    cap_edge = polar + .078*broad + .045*hills + .025*lat
+    land_ice = _smooth((cap_edge - .77) / .17)
+    sea_ice = _smooth((cap_edge + .073*texture - .86) / .115)
+    pack_color = _mix((163, 198, 217), (220, 236, 243), _smooth(.65 + texture + .32*hills))
+    ground = _mix(ground, snow_color, land_ice)
+    ocean = _mix(ocean, pack_color, sea_ice)
+    albedo = _mix(ocean, ground, land)
     albedo *= (1 + .055*texture)[..., None]
 
     # Advect turbulent bands along latitude instead of scattering round blobs.
@@ -185,12 +196,13 @@ def earth_tile(seed, height, start, stop):
     # Red encodes height relative to sea level (.5), so the same texture can
     # drive shore masks and directional relief without a third GPU image.
     sea = .14 + .32*shelf
-    height_map = sea + (.53 + .43*relief - sea)*land
-    height_map += (.53 - height_map)*ice
+    height_map = sea + (.53 + .58*relief - sea)*land
+    height_map += (.53 - height_map)*sea_ice*(1 - land)
     weather = np.stack((height_map, cloud, cirrus), axis=-1)
-    return np.clip(albedo, 0, 255).astype(np.uint8), (weather*255).astype(np.uint8)
+    return (np.clip(albedo, 0, 255).astype(np.uint8),
+            weather.astype(np.float32) if precise else (weather*255).astype(np.uint8))
 
-def refine_earth_tile(seed, height, start, albedo, weather):
+def refine_earth_tile(seed, height, start, albedo, weather, *, precise=False):
     """Add native-resolution shore, relief and cloud detail over broad fields."""
     width = height * 2
     rows = albedo.shape[0]
@@ -206,7 +218,9 @@ def refine_earth_tile(seed, height, start, albedo, weather):
     ridge = _noise(u + .009*np.sin(8*pi*v), v + .006*np.sin(10*pi*u), 191, rng) - .5
     granules = _noise(u + .002*ridge, v + .002*ridge, 347, rng) - .5
     mineral = .68*ridge + .32*granules
-    elevation += .027*mineral*coast + .058*mineral*land
+    relief_rng = np.random.default_rng(2467 + seed * 337)
+    valley = _noise(u + .018*np.sin(8*pi*v), v + .011*np.sin(10*pi*u), 83, relief_rng) - .5
+    elevation += .014*mineral*coast + (.027*mineral + .034*valley)*land
     albedo *= (1 + (.092*land + .12*coast)*mineral)[..., None]
 
     wind = .039*np.sin(6*pi*u + 4*v) + .012*np.sin(14*pi*u - 2*v)
@@ -215,5 +229,6 @@ def refine_earth_tile(seed, height, start, albedo, weather):
     edges = 4*cloud*(1 - cloud)
     cloud += edges*(.22*tendril + .13*fray)
     cirrus += 4*cirrus*(1 - cirrus)*(.18*tendril + .087*fray)
+    np.clip(weather, 0, 1, out=weather)
     return (np.clip(albedo, 0, 255).astype(np.uint8),
-            np.clip(weather*255, 0, 255).astype(np.uint8))
+            weather if precise else (weather*255).astype(np.uint8))

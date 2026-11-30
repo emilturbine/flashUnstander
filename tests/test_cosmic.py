@@ -50,6 +50,26 @@ def test_each_planet_material_can_render_a_fixed_ring():
         pixels = np.frombuffer(image.constBits(), np.uint8).reshape(image.height(), image.width(), 4)
         assert pixels[:, :image.width()//6, 3].max() > 0
 
+
+def test_spin_axis_is_seeded_and_sideways_planets_are_rare():
+    from flashunstander.cosmic import spin_axis_for_conversation
+    from flashunstander.orbit import MEAN_ORBIT_INCLINATION, MEAN_ORBIT_NODE
+
+    ids = [f"axis-{index}" for index in range(2000)]
+    axes = [spin_axis_for_conversation(identifier) for identifier in ids]
+    spin_axis_for_conversation.cache_clear()
+    assert axes == [spin_axis_for_conversation(identifier) for identifier in ids]
+    reference_tip = MEAN_ORBIT_INCLINATION - math.pi/2
+    obliquities = [
+        math.degrees(math.acos(
+            math.cos(tilt - MEAN_ORBIT_NODE)*math.cos(tip)*math.cos(reference_tip)
+            + math.sin(tip)*math.sin(reference_tip)
+        ))
+        for tilt, tip in axes
+    ]
+    assert all(2 <= angle <= 35 or 86 <= angle <= 103 for angle in obliquities)
+    assert 0.005 < sum(angle >= 86 for angle in obliquities) / len(axes) < 0.02
+
 def test_fixed_axis_closeup_uses_one_projection_for_the_whole_scene():
     from flashunstander.closeup import CloseupCamera
 
@@ -106,6 +126,10 @@ def test_earth_geography_and_weather_are_continuous_between_bake_strips():
     assert height[height > 132].max() > 158
     assert all(channel.max() - channel.min() > 90 for channel in (cloud, cirrus))
     assert not np.array_equal(cloud, cirrus)
+    snow_and_ice = (color[..., 0] > 165) & (color[..., 1] > 181) & (color[..., 2] > 187)
+    assert snow_and_ice[:9].mean() > snow_and_ice[17:-17].mean()
+    assert snow_and_ice[-9:].mean() > snow_and_ice[17:-17].mean()
+    assert np.count_nonzero(snow_and_ice[17:-17] & (height[17:-17] > 165)) > 30
 
 def test_near_earth_map_adds_geography_and_cloud_detail_beyond_resampling():
     from flashunstander.earth_material import earth_tile, refine_earth_tile
@@ -120,6 +144,23 @@ def test_near_earth_map_adds_geography_and_cloud_detail_beyond_resampling():
     assert np.count_nonzero(np.abs(refined_color - broad_color) > 2) > 100
     delta = np.abs(refined_weather - broad_weather)
     assert all(np.count_nonzero(delta[..., channel] > 2) > 100 for channel in (0, 1, 2))
+
+
+def test_rock_impacts_and_relief_are_stable_across_strips():
+    from flashunstander.terrain import impact_catalog, rock_tile, terrain_slopes
+
+    catalog = impact_catalog(6)
+    assert catalog == impact_catalog(6) and catalog != impact_catalog(7)
+    height = 96
+    baked_color, elevation = rock_tile(6, height, 0, height, catalog)
+    top = rock_tile(6, height, 0, 41, catalog)
+    bottom = rock_tile(6, height, 41, height, catalog)
+    np.testing.assert_array_equal(baked_color, np.concatenate((top[0], bottom[0])))
+    np.testing.assert_array_equal(elevation, np.concatenate((top[1], bottom[1])))
+    _, uncratered = rock_tile(6, height, 0, height, [])
+    assert np.count_nonzero(uncratered - elevation > .04) > 25
+    assert np.count_nonzero(elevation - uncratered > .01) > 25
+    assert terrain_slopes(elevation)[..., :2].std() > 8
 
 def test_earth_weather_clock_stays_periodic_after_long_runs():
     from flashunstander.earth_material import earth_weather_phases
@@ -155,14 +196,18 @@ def test_storm_tracks_move_and_fade_independently():
 def test_ring_profiles_vary_and_keep_the_stable_ring_assignment():
     from flashunstander.ring_material import ring_profile_for_conversation
 
-    ids = [f"ring-owner-{i}" for i in range(80)]
+    ids = [f"ring-owner-{i}" for i in range(4000)]
     profiles = [ring_profile_for_conversation(identifier) for identifier in ids]
     assert [p is not None for p in profiles] == [
         ring_for_conversation(identifier) is not None for identifier in ids
     ]
     rings = [p for p in profiles if p]
-    assert len({p.bands for p in rings}) >= 4
-    assert {p.gaps for p in rings} == {1, 2, 3}
+    thin = [p for p in rings if p.bands == 1]
+    wide = [p for p in rings if p.bands > 1]
+    assert .07 <= len(thin) / len(rings) <= .13
+    assert all(p.gaps == 0 and .06 <= p.outer - p.inner <= .15 for p in thin)
+    assert {p.bands for p in wide} == {3, 4, 5, 6, 7, 8}
+    assert {p.gaps for p in wide} == {1, 2, 3}
     assert max(p.outer - p.inner for p in rings) - min(p.outer - p.inner for p in rings) > .4
     assert all(1.1 < p.inner < p.outer < p.extent < 2.5 for p in rings)
     ring_profile_for_conversation.cache_clear()

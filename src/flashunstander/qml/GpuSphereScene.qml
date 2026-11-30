@@ -43,10 +43,12 @@ Item {
             property real terrestrial: body.terrestrial || 0
             property real materialKind: body.kind || 0
             readonly property string textureKey: body.texture || ""
+            readonly property bool hasTerrain: textureKey.startsWith("1/") || textureKey.startsWith("2/")
             readonly property bool loadTexture: textureKey !== "" && scene.preloads.includes(textureKey)
             readonly property bool loadComplete: loadTexture
                 && (surface.status === Image.Ready || surface.status === Image.Error)
                 && (!terrestrial || weatherMap.status === Image.Ready || weatherMap.status === Image.Error)
+                && (!hasTerrain || terrainMap.status === Image.Ready || terrainMap.status === Image.Error)
             property real surfaceReady: surface.status === Image.Ready ? 1 : 0
             Behavior on surfaceReady { NumberAnimation { duration: 180 } }
             property real detailLevel: body.detailLevel || 0
@@ -62,6 +64,9 @@ Item {
             property real weatherReady: terrestrial && surface.status === Image.Ready
                                         && weatherMap.status === Image.Ready ? 1 : 0
             Behavior on weatherReady { NumberAnimation { duration: 240 } }
+            property var terrain: hasTerrain ? terrainMap : surface
+            property real terrainReady: hasTerrain && terrainMap.status === Image.Ready ? 1 : 0
+            Behavior on terrainReady { NumberAnimation { duration: 180 } }
 
             onLoadCompleteChanged: {
                 if (loadComplete) {
@@ -79,6 +84,14 @@ Item {
             Image {
                 id: weatherMap
                 source: terrestrial && loadTexture ? "image://planet/" + textureKey + "/weather" : ""
+                visible: false
+                asynchronous: true
+                smooth: true
+                mipmap: true
+            }
+            Image {
+                id: terrainMap
+                source: hasTerrain && loadTexture ? "image://planet/" + textureKey + "/terrain" : ""
                 visible: false
                 asynchronous: true
                 smooth: true

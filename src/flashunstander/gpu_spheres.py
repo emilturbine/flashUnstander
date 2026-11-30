@@ -9,10 +9,13 @@ from PySide6.QtQuick import QQuickImageProvider, QQuickView, QSGRendererInterfac
 
 from .cosmic import _generate_albedo
 from .earth_material import earth_tile, refine_earth_tile
+from .terrain import impact_catalog, rock_tile, terrain_slopes
 from .texture_cache import DetailTextureCache
 
 
 DETAIL_TEXTURE_HEIGHT = 1152
+TERRAIN_TEXTURE_HEIGHT = 1536
+EARTH_TEXTURE_REVISION = 2
 TEXTURE_STRIP_ROWS = 96
 
 
@@ -25,7 +28,7 @@ def _padded_texture(rgb):
 
 
 def _double_longitude(field):
-    field = field.astype(np.float32)
+    field = field.astype(np.float32, copy=False)
     wider = np.empty((field.shape[0], field.shape[1]*2, 3), dtype=np.float32)
     wider[:, ::2] = .75*field + .25*np.roll(field, 1, axis=1)
     wider[:, 1::2] = .75*field + .25*np.roll(field, -1, axis=1)
@@ -39,15 +42,17 @@ def _double_latitudes(field, start, stop):
     return .75*field[original] + .25*field[adjacent]
 
 
-@lru_cache(maxsize=4)
+@lru_cache(maxsize=2)
 def _earth_textures(seed):
-    height = DETAIL_TEXTURE_HEIGHT
+    height = TERRAIN_TEXTURE_HEIGHT
     broad_height = height // 2
     color = np.empty((broad_height, broad_height*2, 3), dtype=np.uint8)
-    weather = np.empty_like(color)
+    weather = np.empty_like(color, dtype=np.float32)
     for start in range(0, broad_height, TEXTURE_STRIP_ROWS):
         stop = min(broad_height, start + TEXTURE_STRIP_ROWS)
-        color[start:stop], weather[start:stop] = earth_tile(seed, broad_height, start, stop)
+        color[start:stop], weather[start:stop] = earth_tile(
+            seed, broad_height, start, stop, precise=True,
+        )
 
     # Continental geometry is low-frequency. Bake it once, then compute
     # shoreline, terrain and cloud detail at the full map resolution.
@@ -55,19 +60,32 @@ def _earth_textures(seed):
     broad_weather = _double_longitude(weather)
     color = np.empty((height, height*2, 3), dtype=np.uint8)
     weather = np.empty_like(color)
+    elevation = np.empty((height, height*2), dtype=np.float32)
     for start in range(0, height, TEXTURE_STRIP_ROWS):
         stop = min(height, start + TEXTURE_STRIP_ROWS)
-        color[start:stop], weather[start:stop] = refine_earth_tile(
+        color[start:stop], fields = refine_earth_tile(
             seed, height, start, _double_latitudes(broad_color, start, stop),
-            _double_latitudes(broad_weather, start, stop) / 255.,
+            _double_latitudes(broad_weather, start, stop), precise=True,
         )
-    return _padded_texture(color), _padded_texture(weather)
+        elevation[start:stop] = fields[..., 0]
+        weather[start:stop] = np.rint(fields*255)
+    return _padded_texture(color), _padded_texture(weather), _padded_texture(terrain_slopes(elevation))
+
+
+@lru_cache(maxsize=2)
+def _rock_textures(seed):
+    height = TERRAIN_TEXTURE_HEIGHT
+    color = np.empty((height, height*2, 3), dtype=np.uint8)
+    elevation = np.empty((height, height*2), dtype=np.float32)
+    impacts = impact_catalog(seed)
+    for start in range(0, height, TEXTURE_STRIP_ROWS):
+        stop = min(height, start + TEXTURE_STRIP_ROWS)
+        color[start:stop], elevation[start:stop] = rock_tile(seed, height, start, stop, impacts)
+    return _padded_texture(color), _padded_texture(terrain_slopes(elevation))
 
 
 @lru_cache(maxsize=8)
 def _surface_texture(kind, seed):
-    if kind == 1:
-        return _earth_textures(seed)[0]
     height = DETAIL_TEXTURE_HEIGHT
     rgb = np.empty((height, height*2, 3), dtype=np.uint8)
     for start in range(0, height, TEXTURE_STRIP_ROWS):
@@ -84,7 +102,7 @@ class SurfaceTextures(QQuickImageProvider):
     def requestImage(self, key, size, requested_size):
         kind, seed, _, *parts = key.split("/")
         kind, seed = int(kind), int(seed)
-        channel = parts.pop() if parts and parts[-1] == "weather" else "surface"
+        channel = parts.pop() if parts and parts[-1] in ("weather", "terrain") else "surface"
         owner = parts[0] if parts else ""
         image = self._get_texture(kind, seed, channel, owner)
         size.setWidth(image.width())
@@ -92,17 +110,19 @@ class SurfaceTextures(QQuickImageProvider):
         return image
 
     def _get_texture(self, kind, seed, channel, owner):
-        height = DETAIL_TEXTURE_HEIGHT
+        height = TERRAIN_TEXTURE_HEIGHT if kind in (1, 2) else DETAIL_TEXTURE_HEIGHT
         width = height * 2 + (height * 2 // 32) * 2
-        cache_key = (kind, seed, channel)
+        material_seed = f"{seed}v{EARTH_TEXTURE_REVISION}" if kind == 1 else seed
+        cache_key = (kind, material_seed, channel)
         saved = self._cache.load(owner, cache_key, width, height) if owner else None
         if saved is not None:
             return saved
-        if kind == 1:
-            color, weather = _earth_textures(seed)
+        if kind in (1, 2):
+            maps = (dict(zip(("surface", "weather", "terrain"), _earth_textures(seed))) if kind == 1
+                    else dict(zip(("surface", "terrain"), _rock_textures(seed))))
             if owner:
-                self._cache.store(owner, (((1, seed, "surface"), color), ((1, seed, "weather"), weather)))
-            return weather if channel == "weather" else color
+                self._cache.store(owner, (((kind, material_seed, name), image) for name, image in maps.items()))
+            return maps[channel]
         image = _surface_texture(kind, seed)
         if owner:
             self._cache.store(owner, ((cache_key, image),))

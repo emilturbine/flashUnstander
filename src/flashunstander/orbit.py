@@ -3,6 +3,9 @@ from dataclasses import dataclass
 from functools import lru_cache
 from math import cos, pi, sin, sqrt
 
+MEAN_ORBIT_NODE = -.34
+MEAN_ORBIT_INCLINATION = 1.05
+
 
 @dataclass(frozen=True)
 class Orbit:
@@ -30,8 +33,8 @@ class Orbit:
 
 @lru_cache(maxsize=64)
 def orbit_for(index):
-    node = -.34 + .10*sin(2.1*index)
-    inclination = 1.05 + .12*cos(1.8*index)
+    node = MEAN_ORBIT_NODE + .10*sin(2.1*index)
+    inclination = MEAN_ORBIT_INCLINATION + .12*cos(1.8*index)
     return Orbit(.055, cos(node), sin(node), cos(inclination), sin(inclination))
 
 
