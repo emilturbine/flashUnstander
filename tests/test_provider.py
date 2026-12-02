@@ -90,3 +90,40 @@ def test_image_model_rejection():
             _ = [event async for event in stream_response(None, "deepseek", "deepseek-pro",
                  [{"role": "user", "content": "describe"}], 100, ["https://example.com/a.png"])]
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("protocol", ["chat", "responses"])
+def test_custom_provider_routes_stream_by_protocol(protocol):
+    from unittest.mock import AsyncMock
+
+    messages = [{"role": "user", "content": "hi"}]
+    if protocol == "chat":
+        stream = FakeStream([
+            NS(choices=[NS(delta=NS(content="ok"), finish_reason="stop")]),
+            NS(choices=[], usage=NS(prompt_tokens=6, completion_tokens=2)),
+        ])
+        create = AsyncMock(return_value=stream)
+        client = NS(chat=NS(completions=NS(create=create)))
+    else:
+        stream = FakeStream([
+            NS(type="response.output_text.delta", delta="ok"),
+            NS(type="response.completed", response=NS(usage=NS(input_tokens=6, output_tokens=2))),
+        ])
+        create = AsyncMock(return_value=stream)
+        client = NS(responses=NS(create=create))
+
+    async def consume():
+        return [event async for event in stream_response(
+            client, "my-gateway", "custom-model", messages, 100, protocol=protocol)]
+
+    events = asyncio.run(consume())
+    assert events[0].text == "ok"
+    assert (events[-1].kind, events[-1].input_tokens, events[-1].output_tokens) == ("completed", 6, 2)
+    arguments = create.await_args.kwargs
+    assert arguments["model"] == "custom-model"
+    if protocol == "chat":
+        assert arguments["messages"] == messages
+        assert "extra_body" not in arguments and "stream_options" not in arguments
+    else:
+        assert arguments["input"] == messages and arguments["store"] is False
+    assert stream.closed

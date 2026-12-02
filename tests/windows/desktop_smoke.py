@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
-from PySide6.QtCore import QObject, QEvent, QMetaObject, QPoint, QPointF, QSettings, Qt
+from PySide6.QtCore import QObject, QEvent, QMetaObject, QPoint, QPointF, QRect, QSettings, Qt
 from PySide6.QtGui import QMouseEvent
 from PySide6.QtQuick import QQuickItem
 import win32con
@@ -19,6 +19,7 @@ from flashunstander.app import Controller, Runtime
 from flashunstander.control_ball import ControlBall
 from flashunstander.control_bridge import ControlBridge
 from flashunstander.desktop import DesktopIntegration
+from flashunstander.formatting import format_message
 from flashunstander.provider import StreamEvent
 from flashunstander.settings_dialog import SettingsDialog
 from flashunstander.window_manager import WindowManager
@@ -182,6 +183,38 @@ def check_scroll(app, window, bridge):
     bridge.set_messages([])
 
 
+def check_table_backscroll(app, window, bridge):
+    answers = window.findChild(QQuickItem, "answerScroll")
+    view = answers.property("contentItem")
+    table = "| Feature | Description |\n| --- | --- |\n| One | table cell |\n| Two | another cell |"
+    paragraph = "The response contains text to be shown while testing a long rich reply."
+    first = "\n\n".join(f"{paragraph} Paragraph {i}." for i in range(35))
+    second = "\n\n".join(f"{paragraph} Later item {i}." for i in range(40))
+    text = "\n\n".join((first, table, second, table))
+    row = dict(role="assistant", text=text, formatted=format_message(text), status="complete")
+    bridge.set_messages([row])
+    wait_for(app, lambda: view.property("contentHeight") > 3*view.height(),
+             "long reply with tables has a scrollable layout")
+    bottom = view.property("contentHeight") - view.height()
+    origin = answers.mapToScene(QPointF(0, 0))
+
+    def capture(offset):
+        view.setProperty("contentY", offset)
+        QTest.qWait(40)
+        frame = window.grabWindow()
+        assert not frame.isNull()
+        scale = frame.devicePixelRatio()
+        # Exclude the scrollbar, whose hover state may change during capture.
+        return frame.copy(QRect(round(origin.x()*scale), round(origin.y()*scale),
+                                round(.8*view.width()*scale), round(view.height()*scale)))
+
+    offsets = [round(bottom*i/12) for i in range(13)]
+    forward = [capture(offset) for offset in offsets]
+    for offset, expected in reversed(list(zip(offsets, forward))):
+        assert capture(offset) == expected, f"reply rendering changed after backscroll to {offset}"
+    bridge.set_messages([])
+
+
 def main():
     app = QApplication([])
     app.setQuitOnLastWindowClosed(False)
@@ -199,11 +232,14 @@ def main():
             dialog = dialogs.pop()
             assert dialog.context.value() == 100_000
             assert dialog.turns.value() == 20
+            assert dialog.image_turns.value() == 3
             dialog.context.setValue(80_000)
             dialog.turns.setValue(30)
+            dialog.image_turns.setValue(2)
             dialog._save()
             assert runtime.config["context_tokens"] == 80_000
             assert runtime.config["context_turns"] == 30
+            assert runtime.config["context_image_turns"] == 2
             ball = ControlBall(app, controls)
             desktop.showRequested.connect(manager.show_recent)
             desktop.hotkeyRequested.connect(controls.openNew)
@@ -230,6 +266,7 @@ def main():
             check_launcher_stacking(app, ball, desktop)
             check_option_colors(last, last_bridge)
             check_scroll(app, last, last_bridge)
+            check_table_backscroll(app, last, last_bridge)
             dialog = last.findChild(QObject, "chatImageDialog")
             assert QMetaObject.invokeMethod(dialog, "open")
             wait_for(app, lambda: dialog.property("visible"), "open the image picker")

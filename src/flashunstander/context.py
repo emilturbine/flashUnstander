@@ -3,6 +3,9 @@ from dataclasses import dataclass
 from typing import Callable, Mapping, Sequence
 
 
+DEFAULT_CONTEXT_IMAGE_TURNS = 3
+
+
 @dataclass(frozen=True)
 class Context:
     messages: list[dict[str, str]]
@@ -12,8 +15,9 @@ class Context:
 
 def select_context(history: Sequence[Mapping], system: str, question: str,
                    count_tokens: Callable[[str], int], budget: int = 16000,
-                   max_turns: int = 10) -> Context:
-    if budget < 1 or max_turns < 0:
+                   max_turns: int = 10, *,
+                   max_image_turns: int = DEFAULT_CONTEXT_IMAGE_TURNS) -> Context:
+    if budget < 1 or max_turns < 0 or max_image_turns < 0:
         raise ValueError("invalid context limits")
     total = count_tokens(system) + count_tokens(question)
     if total > budget:
@@ -38,11 +42,11 @@ def select_context(history: Sequence[Mapping], system: str, question: str,
     messages = []
     if system:
         messages.append({"role": "system", "content": system})
-    for user, assistant in reversed(selected):
-        for item in (user, assistant):
-            message = {"role": item["role"], "content": item["content"]}
-            if item.get("image_url"):
-                message["image_url"] = item["image_url"]
-            messages.append(message)
+    first_image_turn = len(selected) - max_image_turns
+    for index, (user, assistant) in enumerate(reversed(selected)):
+        message = {"role": "user", "content": user["content"]}
+        if index >= first_image_turn and user.get("image_url"):
+            message["image_url"] = user["image_url"]
+        messages.extend((message, {"role": "assistant", "content": assistant["content"]}))
     messages.append({"role": "user", "content": question})
     return Context(messages, len(selected), total)

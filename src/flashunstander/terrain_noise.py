@@ -100,3 +100,9 @@ def spherical_fbm(u, v, seed, mode, *, frequency, ridged=False):
         frequency *= 2
         amplitude *= .5
     return result / 1.875
+
+
+def polar_weight(v):
+    """Smooth transition from 60 to 75 degrees in either hemisphere."""
+    t = np.clip((np.abs(v - .5)*180 - 60)/15, 0, 1)
+    return t*t*(3 - 2*t)

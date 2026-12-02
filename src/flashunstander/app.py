@@ -16,19 +16,20 @@ from openai import AsyncOpenAI
 from PySide6.QtCore import QObject, Signal, QUrl, QTimer, QLockFile
 from PySide6.QtWidgets import QApplication, QMessageBox
 
-from .provider import stream_response
+from .provider import stream_response, supports_images
 from .scheduler import RequestScheduler
 from .service import ConversationService
 from .storage import Store
 from .window_bridge import WindowBridge
 from .window_manager import WindowManager
 from .desktop import DesktopIntegration
-from .context import select_context
+from .context import DEFAULT_CONTEXT_IMAGE_TURNS, select_context
 from .control_ball import ControlBall
 from .control_bridge import ControlBridge
 from .formatting import format_message
 from .settings_dialog import (
-    DEFAULT_CONTEXT_TOKENS, DEFAULT_CONTEXT_TURNS, DEFAULT_OUTPUT_TOKENS, SettingsDialog,
+    BUILTINS, DEFAULT_CONTEXT_TOKENS, DEFAULT_CONTEXT_TURNS, DEFAULT_OUTPUT_TOKENS,
+    MAX_CONTEXT_IMAGE_TURNS, SettingsDialog, api_base_url,
 )
 
 _TOKEN_GROUP = re.compile(r"[A-Za-z0-9_]+|\s+|[^\x00-\x7f]+|[^\w\s]")
@@ -50,8 +51,9 @@ class Runtime(QObject):
         self.directory.mkdir(parents=True, exist_ok=True)
         self.config_path = self.directory / "settings.json"
         self.config = {
-            "provider": "deepseek", "model": "deepseek-flash",
+            "provider": "deepseek", "model": "deepseek-flash", "custom_providers": {},
             "context_tokens": DEFAULT_CONTEXT_TOKENS, "context_turns": DEFAULT_CONTEXT_TURNS,
+            "context_image_turns": DEFAULT_CONTEXT_IMAGE_TURNS,
             "max_output_tokens": DEFAULT_OUTPUT_TOKENS,
         }
         if self.config_path.exists():
@@ -63,6 +65,9 @@ class Runtime(QObject):
                     self.config.update({key: saved[key] for key in self.config if key in saved})
             except (OSError, ValueError):
                 pass
+        self.config["custom_providers"] = self._provider_profiles(self.config["custom_providers"])
+        if self.config["provider"] not in BUILTINS and self.config["provider"] not in self.config["custom_providers"]:
+            self.config.update(provider="deepseek", model="deepseek-flash")
         self.loop = asyncio.new_event_loop()
         self.thread = threading.Thread(target=self._run_loop, daemon=True)
         self.thread.start()
@@ -77,16 +82,44 @@ class Runtime(QObject):
         self.store.recover_interrupted()
         self.service = ConversationService(self.store, RequestScheduler())
 
-    def save_settings(self, provider, model, key, tokens, turns, output):
+    @staticmethod
+    def _provider_profiles(profiles):
+        cleaned = {}
+        if not isinstance(profiles, dict):
+            return cleaned
+        for identifier, profile in profiles.items():
+            if identifier in BUILTINS or not isinstance(profile, dict):
+                continue
+            name, base, protocol = (profile.get(field) for field in ("name", "base_url", "protocol"))
+            if not isinstance(name, str) or not name.strip() or not isinstance(base, str) or protocol not in ("chat", "responses"):
+                continue
+            try:
+                base = api_base_url(base)
+            except ValueError:
+                continue
+            candidates = profile.get("models")
+            models = [model for model in candidates if isinstance(model, str)] if isinstance(candidates, list) else []
+            cleaned[identifier] = dict(name=name.strip(), base_url=base, protocol=protocol,
+                                       models=models)
+        return cleaned
+
+    def save_settings(self, provider, model, key, tokens, turns, output, *,
+                      image_turns=None, profiles=None, keys=None):
         model = model.strip()
-        if provider not in {"deepseek", "openai"} or not model:
+        profiles = self.config["custom_providers"] if profiles is None else self._provider_profiles(profiles)
+        if (provider not in BUILTINS and provider not in profiles) or not model:
             raise ValueError("请选择服务商并填写模型名称")
-        if not (1_000 <= tokens <= 100_000 and 0 <= turns <= 200 and 256 <= output <= 32_768):
+        if image_turns is None:
+            image_turns = self.config["context_image_turns"]
+        if not (1_000 <= tokens <= 100_000 and 0 <= turns <= 200 and 256 <= output <= 32_768
+                and 0 <= image_turns <= MAX_CONTEXT_IMAGE_TURNS):
             raise ValueError("上下文或输出设置超出允许范围")
         updated = dict(self.config, provider=provider, model=model, context_tokens=tokens,
-                       context_turns=turns, max_output_tokens=output)
-        if key.strip():
-            keyring.set_password("flashUnstander", provider, key.strip())
+                       context_turns=turns, context_image_turns=image_turns, max_output_tokens=output,
+                       custom_providers=profiles)
+        for identifier, secret in {**(keys or {}), provider: key}.items():
+            if (identifier in BUILTINS or identifier in profiles) and secret.strip():
+                keyring.set_password("flashUnstander", identifier, secret.strip())
         temporary = self.config_path.with_suffix(".tmp")
         temporary.write_text(json.dumps(updated, ensure_ascii=False, indent=2), encoding="utf-8")
         temporary.replace(self.config_path)
@@ -180,7 +213,7 @@ class Controller(QObject):
         provider = self.config["provider"]
         try:
             key = keyring.get_password("flashUnstander", provider)
-            if not key:
+            if not key and provider not in self.config["custom_providers"]:
                 self.bridge.update_state(status="请右键中控球，在设置中填写 API Key")
                 return False
             images = []
@@ -216,15 +249,24 @@ class Controller(QObject):
         client = None
         try:
             await asyncio.wrap_future(self.ready)
-            client = AsyncOpenAI(api_key=key, base_url="https://api.deepseek.com" if config["provider"] == "deepseek" else None, max_retries=0)
+            provider = config["provider"]
+            profile = config["custom_providers"].get(provider, {})
+            base_url = profile.get("base_url", "https://api.deepseek.com" if provider == "deepseek" else None)
+            client = AsyncOpenAI(api_key=key or "local", base_url=base_url, max_retries=0)
+
             def factory(messages):
-                return stream_response(client, config["provider"], config["model"], messages,
-                                       config["max_output_tokens"], thinking=config["thinking"], search=config["search"])
+                return stream_response(client, provider, config["model"], messages,
+                                       config["max_output_tokens"], thinking=config["thinking"],
+                                       search=config["search"], protocol=profile.get("protocol"),
+                                       omit_auth=not key)
             parameters = {name: config[name] for name in (
-                "provider", "max_output_tokens", "context_tokens", "context_turns", "thinking", "search")}
+                "provider", "max_output_tokens", "context_tokens", "context_turns",
+                "context_image_turns", "thinking", "search")}
+            image_turns = config["context_image_turns"] if supports_images(provider, config["model"]) else 0
             _, future, context = self.service.submit(
                 self.conversation_id, question, factory, count_tokens,
                 budget=config["context_tokens"], max_turns=config["context_turns"],
+                max_image_turns=image_turns,
                 image_url=images[0] if images else None, on_event=self.event.emit,
                 model=config["model"], parameters=parameters,
             )

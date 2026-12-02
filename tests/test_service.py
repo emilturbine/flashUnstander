@@ -65,3 +65,48 @@ def test_process_events_stay_out_of_persisted_answer(tmp_path):
             store.close()
 
     asyncio.run(scenario())
+
+
+def test_historical_image_limit_keeps_text_and_current_attachment(tmp_path):
+    async def scenario():
+        store = Store(tmp_path / "history.db")
+        conversation = store.create_conversation()
+        scheduler = RequestScheduler()
+        service = ConversationService(store, scheduler)
+        for index in range(5):
+            image = None if index == 3 else f"https://example.test/old-{index}.png"
+            store.add_message(conversation, "user", f"question {index}", image_url=image)
+            store.add_message(conversation, "assistant", f"answer {index}")
+
+        received = []
+
+        def stream(messages):
+            received.extend(messages)
+            return mock_stream(["answer"])
+
+        current_image = "https://example.test/current.png"
+        try:
+            _, future, context = service.submit(conversation, "current", stream, len,
+                                                max_image_turns=2, image_url=current_image)
+            await future
+            assert context.turns == 5
+            assert [message["content"] for message in received[:-1]] == [
+                f"{kind} {index}" for index in range(5) for kind in ("question", "answer")
+            ]
+            assert [message["image_url"] for message in received if "image_url" in message] == [
+                "https://example.test/old-4.png", current_image,
+            ]
+            assert store.messages(conversation)[0]["image_url"] == "https://example.test/old-0.png"
+
+            await asyncio.sleep(0)
+            received.clear()
+            _, future, _ = service.submit(conversation, "next", stream, len,
+                                          max_image_turns=0, image_url=current_image)
+            await future
+            assert all("image_url" not in message for message in received[:-1])
+            assert received[-1]["image_url"] == current_image
+        finally:
+            await scheduler.close()
+            store.close()
+
+    asyncio.run(scenario())

@@ -198,6 +198,9 @@ ApplicationWindow {
                             height: bubbleContent.implicitHeight + 14
                             color: message.fromUser ? (window.lightTheme ? "#dce9ff" : "#333029") : window.surface
                             radius: 8
+                            // Keep the entire table document in the text renderer's viewport.
+                            // The outer ScrollView still clips the bubble as it moves.
+                            clip: !message.fromUser && message.richBody.includes("<table")
 
                             ColumnLayout {
                                 id: bubbleContent

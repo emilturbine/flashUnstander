@@ -4,14 +4,14 @@ import numpy as np
 
 from .cosmic import _smooth
 from .earth_material import _mix, _noise
-from .terrain_noise import spherical_fbm
+from .terrain_noise import polar_weight, spherical_fbm
 
 
 def terrain_slopes(elevation):
     """Encode the east and north slopes linearly so they average in mipmaps."""
     rows, columns = elevation.shape
     latitudes = np.pi * ((np.arange(rows, dtype=np.float32) + .5)/rows - .5)
-    arc = np.maximum(.14, np.cos(latitudes))[:, None]
+    arc = np.cos(latitudes)[:, None]
     east = (np.roll(elevation, -1, axis=1) - np.roll(elevation, 1, axis=1))
     east *= columns / (4*np.pi) / arc
     north = np.gradient(elevation, np.pi/rows, axis=0)
@@ -57,17 +57,40 @@ def rock_tile(seed, height, start, stop, impacts, *, noise_mode="legacy"):
     elevation += .010*chips
     pigment = .12*(broad - .5) + .09*(ridges - .5) + .072*(grain - .5)*polar_fade + .11*chips
 
+    weight = polar_weight(v[:, None])
+    rows = weight[:, 0] > 0
+    if np.any(rows):
+        mode = noise_mode if noise_mode != "legacy" else "value-fbm"
+        stone = spherical_fbm(u[None, :], v[rows, None], seed + 803, mode, frequency=18.)
+        w = weight[rows]
+        polar_color = _mix((123, 83, 67), (197, 146, 118), _smooth(.5 + stone))
+        albedo[rows] += w[..., None]*(polar_color - albedo[rows])
+        pigment[rows] *= 1 - w
+        elevation[rows] += w*(.18 + .32*stone - elevation[rows])
+
     for longitude, latitude, size, shape, age, angle, fresh in impacts:
         dy = (v - latitude)/size
         rows = np.flatnonzero(np.abs(dy) < 1.75)
         if not rows.size:
             continue
-        projected_width = size*.5*shape / max(.23, np.cos(np.pi*(latitude - .5)))
-        dx = ((u - longitude + .5) % 1 - .5)/projected_width
-        columns = np.flatnonzero(np.abs(dx) < 1.75)
+        # Bound the spherical cap in longitude, then project onto the
+        # impact's own tangent plane. A cap crossing a pole spans every meridian.
+        phi = np.pi*(latitude - .5)
+        radius_angle = 1.8*np.pi*size*max(1., shape)
+        delta = 2*np.pi*((u - longitude + .5) % 1 - .5)
+        limit = (np.pi if abs(phi) + radius_angle >= np.pi/2 else
+                 np.arcsin(np.sin(radius_angle)/np.cos(phi)))
+        columns = np.flatnonzero(np.abs(delta) <= limit)
         if not columns.size:
             continue
-        x, y = dx[columns][None, :], dy[rows][:, None]
+        lat = np.pi*(v[rows, None] - .5)
+        lon = delta[columns]
+        x = np.cos(lat)*np.sin(lon)
+        y = np.sin(lat)*np.cos(phi) - np.cos(lat)*np.sin(phi)*np.cos(lon)
+        dot = np.sin(lat)*np.sin(phi) + np.cos(lat)*np.cos(phi)*np.cos(lon)
+        distance = np.hypot(x, y)
+        scale = np.arctan2(distance, dot)/(np.maximum(distance, 1e-12)*np.pi*size)
+        x, y = x*scale/shape, y*scale
         region = np.ix_(rows, columns)
         heading = np.arctan2(y, x)
         rubble = chips[region]

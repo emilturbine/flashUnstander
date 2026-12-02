@@ -6,7 +6,7 @@ import numpy as np
 
 from .cosmic import _smooth
 from .drainage import paint_river_tile
-from .terrain_noise import spherical_fbm
+from .terrain_noise import polar_weight, spherical_fbm
 
 
 def earth_weather_phases(seconds):
@@ -211,6 +211,19 @@ def earth_tile(seed, height, start, stop, *, precise=False, noise_mode="legacy")
     terrain_height -= above_highland**2 / (above_highland + .08)
     height_map = sea + (.53 + terrain_height - sea)*land
     height_map += (.53 - height_map)*sea_ice*(1 - land)
+    weight = polar_weight(v)
+    rows = weight[:, 0] > 0
+    if np.any(rows):
+        w = weight[rows]
+        mode = noise_mode if noise_mode != "legacy" else "value-fbm"
+        floes = spherical_fbm(u, v[rows], seed + 703, mode, frequency=9.)
+        cracks = spherical_fbm(u, v[rows], seed + 704, mode, frequency=40.)
+        ice = _smooth((polar[rows] - .76 + .12*floes + .018*cracks)*7)
+        ice_color = _mix((165, 194, 211), (231, 239, 243),
+                         _smooth(.59 + .54*floes + .27*cracks))
+        cover = (w*ice)[..., None]
+        albedo[rows] += cover*(ice_color - albedo[rows])
+        height_map[rows] += w*ice*(.535 + .009*floes + .003*cracks - height_map[rows])
     weather = np.stack((height_map, cloud, cirrus), axis=-1)
     return (np.clip(albedo, 0, 255).astype(np.uint8),
             weather.astype(np.float32) if precise else (weather*255).astype(np.uint8))
@@ -230,10 +243,14 @@ def refine_earth_tile(seed, height, start, albedo, weather, *, precise=False, wa
     land = _smooth((elevation - .52)*8)
     ridge = _noise(u + .009*np.sin(8*pi*v), v + .006*np.sin(10*pi*u), 191, rng) - .5
     granules = _noise(u + .002*ridge, v + .002*ridge, 347, rng) - .5
+    detail_weight = 1 - polar_weight(v)
+    ridge *= detail_weight
+    granules *= detail_weight
     mineral = .68*ridge + .32*granules
     fine_edges = .60*granules + .40*ridge
     relief_rng = np.random.default_rng(2467 + seed * 337)
     valley = _noise(u + .018*np.sin(8*pi*v), v + .011*np.sin(10*pi*u), 83, relief_rng) - .5
+    valley *= detail_weight
     shoreline = 1 - _smooth((abs(elevation - .497) - .009)*24)
     shallows = _smooth((elevation - .265)*6.2) * (1 - _smooth((elevation - .447)*15))
     elevation += (.018*mineral*coast + .012*fine_edges*shoreline

@@ -123,6 +123,21 @@ float movingStorm(vec2 uv, vec2 origin, vec4 state, float direction, float turbu
     return .91 * state.w * relief * broken * smoothstep(.28, .88, arm);
 }
 
+float polarWeight(vec2 uv) {
+    return smoothstep(60.0, 75.0, abs(uv.y - .5)*180.0);
+}
+
+// Project into a rotating polar disc before reading a midlatitude patch
+// of the existing atlas. All meridians meet at the same moving sample.
+vec2 polarPatch(vec2 uv, float drift, float phase) {
+    float lat = (uv.y - .5)*3.14159265;
+    float radius = cos(lat);
+    float angle = 6.2831853*uv.x - drift + .36*radius*sin(phase);
+    vec2 disc = radius*vec2(cos(angle), sign(lat)*sin(angle));
+    vec2 center = vec2(stormOrigin + .19*sign(lat), .5 + .105*sign(lat));
+    return center + disc*vec2(.21, .42) + .015*vec2(cos(phase), sin(phase));
+}
+
 float lowerWeather(vec2 shellUv) {
     vec2 centerA = vec2(.13 + stormOrigin, .66);
     vec2 centerB = vec2(.48 + stormOrigin, .30);
@@ -136,7 +151,8 @@ float lowerWeather(vec2 shellUv) {
     float storms = max(movingStorm(flow, centerA, storm0, 1.0, front),
                        max(movingStorm(flow, centerB, storm1, -1.0, front),
                            movingStorm(flow, centerC, storm2, 1.0, front)));
-    return front + (1.0 - front)*storms;
+    float polarCloud = sampleWrapped(weather, polarPatch(shellUv, weatherDrift, weatherEvolution)).g;
+    return mix(front + (1.0 - front)*storms, polarCloud, polarWeight(shellUv));
 }
 
 float sphereCoverage(vec2 xy, float radial) {
@@ -167,7 +183,7 @@ vec3 raisedTerrainNormal(vec3 normal, vec2 packedSlope, float strength) {
     east /= max(latitudeScale, .001);
     vec3 north = cross(normal, east);
     float fade = terrainReady * smoothstep(.035, .21, normal.z)
-                              * smoothstep(.025, .17, latitudeScale);
+                              * smoothstep(.001, .025, latitudeScale);
     return normalize(normal - strength*fade*(slope.x*east + slope.y*north));
 }
 
@@ -212,16 +228,27 @@ vec3 ovalVortex(vec3 atmosphere, vec2 uv, vec2 center, vec2 size,
     return mix(atmosphere, stormColor, mask * strength);
 }
 
+float cloudRadius() {
+    return mix(1.018, 1.025, detailLevel);
+}
+
+vec2 visibleCloudUv(vec2 xy, float radius) {
+    vec2 shell = xy / radius;
+    return sphereUv(shell, sqrt(max(0.0, 1.0 - dot(shell, shell))));
+}
+
 vec2 cloudShadowUv(vec3 normal) {
-    const float shellRadius = 1.018;
-    float towardLight = max(0.0, dot(normal, light));
-    float distance = sqrt(towardLight*towardLight + shellRadius*shellRadius - 1.0) - towardLight;
+    float shellRadius = cloudRadius();
+    float incidence = dot(normal, light);
+    float thickness = shellRadius*shellRadius - 1.0;
+    // Intersect the cloud shell along the same parallel ray used for lighting.
+    float distance = sqrt(incidence*incidence + thickness) - incidence;
     vec3 hit = (normal + distance*light) / shellRadius;
     return sphereUv(hit.xy, hit.z);
 }
 
 float sharpCloudShadow(float density, float threshold) {
-    float edge = max(.035, .65*fwidth(density));
+    float edge = max(mix(.035, .022, detailLevel), .58*fwidth(density));
     return smoothstep(threshold-edge, threshold+edge, density);
 }
 
@@ -250,12 +277,12 @@ vec3 iceAtmosphere(vec2 uv, vec3 normal) {
     float belt = exp(-front*front) * gap * (.46 + .54*mist.g);
     color += vec3(.10, .13, .12) * (polar*mix(.72, .28, activity) + .65*belt);
 
-    float vapor = iceVapor(uv);
+    float vapor = iceVapor(visibleCloudUv(normal.xy, cloudRadius()));
     float detail = mix(.44, 1.0, detailLevel);
     float vaporEdge = max(.075, .7*fwidth(vapor));
     float cover = smoothstep(.74-vaporEdge, .74+vaporEdge, vapor) * mix(.18, .48, activity) * detail;
     float shadow = sharpCloudShadow(iceVapor(cloudShadowUv(normal)), .74);
-    color *= 1.0 - .18*shadow*activity*detail*smoothstep(0.0, .23, dot(normal, light));
+    color *= 1.0 - (.18 + .04*detailLevel)*shadow*activity*detail*smoothstep(0.0, .23, dot(normal, light));
 
     vec2 center = vec2(.57 + stormOrigin + .083*sin(phase), .64 + .024*cos(phase));
     float presence = activity * (.37 + .24*sin(phase + 1.1)) * detail;
@@ -347,6 +374,16 @@ float ringDensity(float radius, float pixel) {
     return clamp(density * texture * envelope, 0.0, .87);
 }
 
+float ringSunlight(vec3 point, vec3 plane) {
+    float slope = dot(plane, light);
+    if (ringPattern.z <= 0.0 || abs(slope) <= .006)
+        return 1.0;
+    float travel = -dot(plane, point) / slope;
+    float crossing = length(point + travel*light);
+    float dust = ringDensity(crossing, max(.005, fwidth(crossing)));
+    return 1.0 - .65*dust*step(0.0, travel);
+}
+
 float ringParticles(vec3 point, vec3 plane, float radius) {
     vec3 tangent = normalize(cross(plane, vec3(0.0, 0.0, 1.0)));
     vec3 bitangent = cross(plane, tangent);
@@ -405,6 +442,20 @@ void main() {
         vec3 material = materialKind > 3.5 ? iceAtmosphere(uv, normal)
                       : materialKind > 2.5 ? giantAtmosphere(uv)
                                           : sampleWrapped(surface, uv);
+        if (materialKind > 2.5) {
+            vec2 capUv = polarPatch(uv, weatherDrift, weatherEvolution);
+            vec3 polarCloud = sampleWrapped(surface, capUv);
+            vec3 polarTint = materialKind > 3.5 ? vec3(.38, .60, .72) : vec3(.65, .51, .40);
+            vec3 cap = mix(polarTint, polarCloud, .62);
+            if (materialKind > 3.5) {
+                vec2 shadowPatch = polarPatch(cloudShadowUv(normal), weatherDrift, weatherEvolution);
+                float vapor = sharpCloudShadow(sampleWrapped(surface, shadowPatch).b, .74);
+                vec2 vaporPatch = polarPatch(visibleCloudUv(xy, cloudRadius()), weatherDrift, weatherEvolution);
+                cap += .10*(sampleWrapped(surface, vaporPatch).b - polarCloud.b);
+                cap *= 1.0 - .12*vapor*smoothstep(0.0, .23, dot(normal, light));
+            }
+            material = mix(material, cap, polarWeight(uv));
+        }
         color = mix(color, material, surfaceReady);
     }
     if (selfLit > 0.5) {
@@ -440,20 +491,26 @@ void main() {
             float relief = clamp((dot(rockNormal, light) - incidence)*1.20, -.26, .22);
             color *= 1.0 + relief * daylight;
         }
-        color *= mix(shadowLight, 1.055, diffuse);
+        vec3 plane = spinPole();
+        float sunVisibility = ringSunlight(normal, plane);
+        float direct = max(0.0, 1.055-shadowLight)*diffuse*sunVisibility;
+        color *= shadowLight + direct;
         float litRim = mix(0.12, 1.0, smoothstep(-0.3, 0.2, incidence));
         if (terrestrial > 0.5) {
             if (weatherReady > 0.0) {
-                vec2 shell = xy / 1.018;
+                vec2 shell = xy / cloudRadius();
                 float shellZ = sqrt(max(0.0, 1.0 - dot(shell, shell)));
                 vec2 shellUv = sphereUv(shell, shellZ);
                 float cloud = lowerWeather(shellUv);
-                vec2 highCloudUv = weatherFlow(shellUv + vec2(0.0, .012), cirrusDrift,
+                vec2 highCloudUv = weatherFlow(visibleCloudUv(xy, cloudRadius() + .008*detailLevel) + vec2(0.0, .012), cirrusDrift,
                                                weatherEvolution + .8, 1.0);
                 float highEvolution = regionalEvolution(highCloudUv, weatherEvolution + 1.4);
                 float cirrus = mix(sampleWrapped(weather, highCloudUv).b,
                                    sampleWrapped(weather, highCloudUv + vec2(.23, -.024)).b,
                                    .12 + .7*highEvolution);
+                float polarCirrus = sampleWrapped(weather, polarPatch(visibleCloudUv(xy, cloudRadius() + .008*detailLevel), cirrusDrift,
+                                                                      weatherEvolution + 1.4)).b;
+                cirrus = mix(cirrus, polarCirrus, polarWeight(shellUv));
                 float elevation = sampleWrapped(weather, uv).r;
                 float ocean = 1.0 - smoothstep(.462, .515, elevation);
                 float dryLand = smoothstep(.53, .62, elevation);
@@ -464,7 +521,8 @@ void main() {
                 color *= 1.0 + reliefLight*dryLand*daylight*weatherReady;
                 float shadow = lowerWeather(cloudShadowUv(normal));
                 float cloudShadow = sharpCloudShadow(shadow, .47);
-                color *= 1.0 - .27 * cloudShadow * daylight * weatherReady;
+                float directFraction = direct / max(.001, shadowLight + direct);
+                color *= 1.0 - mix(.38, .52, detailLevel)*cloudShadow*directFraction*weatherReady;
 
                 // Keep blue water in the diffuse pass; add directional glint
                 // and grazing reflection rather than a broad white hotspot.
@@ -480,7 +538,7 @@ void main() {
                 float sharpGlint = .34 * pow(angle, 91.0);
                 float fresnel = .024 + .18 * pow(1.0-z, 5.0);
                 float riverWater = reliefData.b*terrainReady;
-                float clearWater = max(ocean, .68*riverWater) * daylight * (1.0-.86*cloud) * weatherReady;
+                float clearWater = max(ocean, .68*riverWater) * daylight * sunVisibility * (1.0-.86*cloud) * weatherReady;
                 color += (vec3(0.88, 0.81, 0.66) * (broadGlint + sharpGlint)
                           + vec3(0.20, 0.38, 0.57) * fresnel) * clearWater;
 
@@ -490,10 +548,11 @@ void main() {
                 float cloudIncidence = dot(vec3(shell, shellZ), light);
                 float cloudFeather = max(.001, 1.75 * fwidth(cloudIncidence));
                 float cloudDay = smoothstep(-cloudFeather, cloudFeather, cloudIncidence);
-                float cloudLight = mix(.23, .51 + .49*pow(max(0.0, cloudIncidence), .48), cloudDay);
+                float cloudSun = ringSunlight(vec3(shell, shellZ)*cloudRadius(), plane);
+                float cloudLight = mix(.23, .51 + .49*pow(max(0.0, cloudIncidence), .48), cloudDay*cloudSun);
                 float raisedEdge = clamp(cloud - shadow, -.27, .25);
                 vec3 cloudColor = vec3(0.83, 0.90, 0.96)
-                               * (cloudLight + .45*raisedEdge*cloudDay);
+                               * (cloudLight + .45*raisedEdge*cloudDay*cloudSun);
                 color = mix(color, cloudColor, cover);
             }
             vec3 air = vec3(0.22, 0.56, 0.93);
@@ -509,7 +568,6 @@ void main() {
             color += haze * pow(1.0 - z, 3.3) * litRim;
         }
 
-        vec3 plane = spinPole();
         if (ringPattern.y > ringPattern.x && ringPattern.z > 0.0 && abs(plane.z) > .008) {
             float ringZ = -dot(plane.xy, xy) / plane.z;
             vec3 ring = vec3(xy, ringZ);
@@ -519,13 +577,6 @@ void main() {
             float clearance = 1.0 - r*r + along*along;
             float shadowEdge = max(.002, .55*fwidth(clearance));
             float shadow = step(0.0, along) * smoothstep(-shadowEdge, shadowEdge, clearance);
-            float slope = dot(plane, light);
-            if (abs(slope) > 0.006) {
-                float travel = -dot(plane, normal) / slope;
-                float crossing = length(normal + travel * light);
-                float projectedDust = ringDensity(crossing, max(.005, fwidth(crossing)));
-                color *= 1.0 - .58 * projectedDust * step(0.0, travel);
-            }
             float glint = ringParticles(ring, plane, r) * (1.0-shadow)
                         * smoothstep(.075, .30, density);
             density = clamp(density + .75*glint, 0.0, .96);

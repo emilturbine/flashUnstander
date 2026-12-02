@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from typing import Callable
 from uuid import uuid4
 
-from .context import select_context
+from .context import DEFAULT_CONTEXT_IMAGE_TURNS, select_context
 from .scheduler import RequestScheduler
 
 
@@ -30,14 +30,16 @@ class ConversationService:
         self._active = {}
 
     def submit(self, conversation_id, question, stream_factory, count_tokens: Callable,
-               *, system="", budget=16000, max_turns=10, on_event=None, image_url=None,
+               *, system="", budget=16000, max_turns=10, max_image_turns=DEFAULT_CONTEXT_IMAGE_TURNS,
+               on_event=None, image_url=None,
                model=None, parameters=None):
         if conversation_id in self._active:
             raise ValueError("conversation already has a pending request")
         if not question.strip() and not image_url:
             raise ValueError("question must not be empty")
         history = self.store.messages(conversation_id, limit=max(50, max_turns * 2))
-        context = select_context(history, system, question, count_tokens, budget, max_turns)
+        context = select_context(history, system, question, count_tokens, budget, max_turns,
+                                 max_image_turns=max_image_turns)
         if image_url:
             context.messages[-1]["image_url"] = image_url
         run_id = uuid4().hex

@@ -2,6 +2,8 @@
 from dataclasses import dataclass
 from typing import Any, AsyncIterator
 
+from openai import omit
+
 
 @dataclass(frozen=True)
 class StreamEvent:
@@ -54,15 +56,18 @@ def _format_search_event(stage: str, call: dict) -> str:
 async def stream_response(client: Any, provider: str, model: str,
                           messages: list[dict], max_output_tokens: int,
                           image_urls: list[str] | None = None, *,
-                          thinking: bool = False, search: bool = False) -> AsyncIterator[StreamEvent]:
+                          thinking: bool = False, search: bool = False,
+                          protocol: str | None = None, omit_auth: bool = False) -> AsyncIterator[StreamEvent]:
     """Stream text and final usage. The caller owns the async client and cancellation.
 
     Images are URL or data URLs supplied by the caller, and apply to the final
     user message. Errors propagate so partial output can be retained upstream.
     """
     images = image_urls or []
-    if provider not in {"openai", "deepseek"}:
-        raise ValueError("unsupported provider")
+    if protocol is None:
+        protocol = {"openai": "responses", "deepseek": "chat"}.get(provider)
+    if protocol not in {"chat", "responses"}:
+        raise ValueError("不支持的 API 协议")
     if thinking and not supports_thinking(provider, model):
         raise ValueError("当前模型没有启用思考的接口")
     if search and not supports_search(provider, model):
@@ -71,22 +76,24 @@ async def stream_response(client: Any, provider: str, model: str,
         raise ValueError("the last message must be a user message")
     if (images or any(message.get("image_url") for message in messages)) and not supports_images(provider, model):
         raise ValueError("the selected model does not support images")
+    headers = {"extra_headers": {"Authorization": omit}} if omit_auth else {}
     prepared = [dict(message) for message in messages]
     for message in prepared:
         image = message.pop("image_url", None)
         if image:
-            if provider == "openai":
+            if protocol == "responses":
                 message["content"] = [{"type": "input_text", "text": message["content"]},
                                       {"type": "input_image", "image_url": image}]
             else:
                 message["content"] = [{"type": "text", "text": message["content"]},
                                       {"type": "image_url", "image_url": {"url": image}}]
-    if provider == "openai":
+    if protocol == "responses":
         if images:
             prepared[-1]["content"] = ([{"type": "input_text", "text": prepared[-1]["content"]}]
                 + [{"type": "input_image", "image_url": url} for url in images])
         stream = await client.responses.create(model=model, input=prepared, stream=True,
-                                               store=False, max_output_tokens=max_output_tokens)
+                                               store=False, max_output_tokens=max_output_tokens,
+                                               **headers)
         try:
             async for event in stream:
                 if event.type == "response.output_text.delta":
@@ -112,9 +119,10 @@ async def stream_response(client: Any, provider: str, model: str,
             options["thinking"] = {"type": "enabled" if thinking else "disabled"}
         if search:
             options["tools"] = [{"type": "deepseek_web_search"}]
+        extensions = {"stream_options": {"include_usage": True}, "extra_body": options} if provider == "deepseek" else {}
         stream = await client.chat.completions.create(
             model=model, messages=prepared, stream=True, max_tokens=max_output_tokens,
-            stream_options={"include_usage": True}, extra_body=options,
+            **extensions, **headers,
         )
         usage = None
         finish_reason = None
@@ -122,7 +130,7 @@ async def stream_response(client: Any, provider: str, model: str,
         try:
             async for chunk in stream:
                 if getattr(chunk, "error", None):
-                    raise RuntimeError("DeepSeek 未能完成生成")
+                    raise RuntimeError("服务商未能完成生成")
                 if getattr(chunk, "usage", None) is not None:
                     usage = chunk.usage
                 for choice in chunk.choices:
