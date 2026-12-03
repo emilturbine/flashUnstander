@@ -6,12 +6,12 @@ from random import Random
 from sys import platform
 from time import monotonic
 
-from PySide6.QtCore import Qt, QTimer, QRectF, QPoint, QPointF, QSettings
+from PySide6.QtCore import Qt, QTimer, QRect, QRectF, QPoint, QPointF, QSettings
 from PySide6.QtGui import QCursor, QRegion, QPainter, QColor, QRadialGradient, QPen, QPolygonF, QLinearGradient, QVector4D
 from .starfield import Starfield
 from .texture_cache import DetailTextureCache
 from .gpu_spheres import GpuSphereLayer
-from .closeup import CloseupCamera, flight_progress
+from .closeup import CloseupCamera, flight_progress, roll_xy
 from .cosmic import (
     RING_EXTENT, ring_for_conversation, sphere, spin_axis_for_conversation,
     spin_period_for_conversation,
@@ -21,11 +21,11 @@ from .ring_material import ring_profile_for_conversation
 from .orbit import (
     PLANET_MATERIALS, guide_points, orbit_for, orbital_speed, planet_mass_ratio,
     planet_radius, project, physical_orbit_axis, physical_planet_radius,
-    AU_IN_EARTH_RADII, PHYSICAL_STAR_RADIUS,
+    AU_IN_EARTH_RADII, PHYSICAL_STAR_RADIUS, orbit_axis_roll,
 )
 from PySide6.QtWidgets import (
     QApplication, QColorDialog, QDialog, QDialogButtonBox, QFormLayout, QHBoxLayout, QLabel,
-    QMenu, QMessageBox, QPushButton, QSlider,
+    QMenu, QPushButton, QSlider,
 )
 
 if platform == "win32":
@@ -76,6 +76,8 @@ class ControlBall(QPushButton):
         self.shortcut_available = shortcut_available
         self._press_position = None
         self._dragging = False
+        self._last_click_was_sun = False
+        self._sun_double_click = False
         self.setWindowFlags(
             Qt.WindowType.Tool
             | Qt.WindowType.FramelessWindowHint
@@ -85,9 +87,8 @@ class ControlBall(QPushButton):
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setAccessibleName("新建 flashUnstander 问答窗口")
+        self.setAccessibleName("双击恒星新建 flashUnstander 问答窗口")
         self.setWindowTitle("flashUnstander 中控")
-        self.clicked.connect(controls.openNew)
         controls.windowsChanged.connect(self._refresh_tooltip)
         self._refresh_tooltip()
         self.setFixedSize(270, 270)
@@ -109,6 +110,13 @@ class ControlBall(QPushButton):
         self._hover_anchor = None
         self._hover_until = 0.0
         self._hover_rearm_at = None
+        self._inspection_index = None
+        self._inspection_right = False
+        self._menu_active = False
+        self._surface_active = False
+        self._surface_progress = 0.
+        self._surface_hit_clip = None
+        controls.deleteRequested.connect(self._delete_confirmed)
         self.timer = QTimer(self, singleShot=True)
         self.timer.setTimerType(Qt.TimerType.PreciseTimer)
         self.timer.timeout.connect(self._frame_tick)
@@ -165,6 +173,10 @@ class ControlBall(QPushButton):
         self._last_tick = now
         target = (float(self._hover_active(now)) if self._appearance_preview is None
                   else self._appearance_preview)
+        if not target:
+            self._inspection_index = None
+            self._surface_active = False
+            self.controls.dismissPreview()
         # Closed-form critically damped spring. Retain velocity on reversal.
         offset = self.expansion - target
         frequency = 10.
@@ -186,14 +198,28 @@ class ControlBall(QPushButton):
         self._sync_viewport()
         self._schedule_detail_preload()
         self._update_flight(now)
+        settled = self.expansion > .9 and self._flight_weights.get(self.focused, 0.) > .96
+        planet = 0 <= self.focused < self.controls.windowCount
+        if target and settled and planet and self._appearance_preview is None:
+            bounds = self._planet_bounds(self.focused)
+            if bounds is not None:
+                refresh = self._inspection_index != self.focused or self._inspection_right != self._surface_active
+                self._inspection_index = self.focused
+                self._inspection_right = self._surface_active
+                self.controls.previewWindow(self.focused, bounds, self.always_on_top,
+                                            prefer_right=self._inspection_right, refresh=refresh)
+        direction = 1 if self._surface_active and settled and planet else -1
+        self._surface_progress = max(0., min(1., self._surface_progress + direction*dt/.48))
+        scene_dt = dt*(1 - .75*flight_progress(self._surface_progress))
         masses, _, axes, _ = self._planet_layout(self.expansion * self._flight_weights.get(-1, 0.))
         for i, axis in enumerate(axes):
             if i == len(self._orbital_angles):
                 self._orbital_angles.append((.22 + i*2.39996) % tau)
             self._orbital_angles[i] = (
-                self._orbital_angles[i] + dt*orbital_speed(axis, masses[i])
+                self._orbital_angles[i] + scene_dt*orbital_speed(axis, masses[i])
             ) % tau
-        self._spin_time += dt
+        self._spin_time += scene_dt
+        self._starfield.animation_time = self._spin_time
         if self._starfield.isVisible():
             self._starfield.update()
         self.update()
@@ -204,9 +230,12 @@ class ControlBall(QPushButton):
     def _texture_key(self, index):
         if index < 0:
             return "0/0/detail/solar-core"
-        kind = 1 + index % 4
         identifier = self.controls.conversationId(index)
-        return f"{kind}/{index+1}/detail/{identifier}" if identifier else ""
+        appearance = self.controls.planetAppearance(index)
+        if not identifier or appearance is None:
+            return ""
+        kind, seed = appearance
+        return f"{kind}/{seed}/detail/{identifier}"
 
     def _schedule_detail_preload(self, *, immediate=False):
         if self._gpu_layer is None or not self.isVisible():
@@ -248,6 +277,9 @@ class ControlBall(QPushButton):
 
     def hideEvent(self, event):
         self._restack_timer.stop()
+        self.controls.dismissPreview()
+        self._inspection_index = None
+        self._surface_active = False
         if platform == "win32":
             self._stack_watchdog.stop()
         self._starfield.hide()
@@ -348,12 +380,22 @@ class ControlBall(QPushButton):
 
     def _body_at(self, point):
         for center, radius, index in reversed(self.targets):
+            clip = self._surface_hit_clip if index == self.focused else None
+            if clip is not None and not clip.contains(QPointF(point)):
+                continue
             if hypot(point.x() - center.x(), point.y() - center.y()) <= radius + 1:
                 return index
         return None
 
     def _hover_active(self, now):
         cursor = QCursor.pos()
+        if self._menu_active and self._hover_anchor is not None:
+            return True
+        preview = self.controls.previewGeometry()
+        if preview is not None and preview.adjusted(-20, -3, 20, 3).contains(cursor):
+            self._hover_anchor = cursor
+            self._hover_until = now + .55
+            return True
         if self._hover_rearm_at is not None:
             # During collapse, changing geometry must not re-arm a still cursor.
             delta = cursor - self._hover_rearm_at
@@ -415,7 +457,8 @@ class ControlBall(QPushButton):
         masses, sizes = [], []
         scale = self._size_scale(expansion)
         for i in range(count):
-            material = PLANET_MATERIALS[i % len(PLANET_MATERIALS)]
+            kind, _ = self.controls.planetAppearance(i) or (1, 0)
+            material = PLANET_MATERIALS[kind - 1]
             tokens = self.controls.contextTokens(i)
             masses.append(planet_mass_ratio(planet_radius(tokens, 0, material), material))
             diameter_scale = 1 + (STANDBY_PLANET_SCALE - 1) * (1 - expansion)
@@ -440,7 +483,7 @@ class ControlBall(QPushButton):
         return profile.extent if profile else 1.
 
     def _sync_viewport(self):
-        key = tuple((self.controls.contextTokens(i), self._ring_extent(i))
+        key = tuple((self.controls.contextTokens(i), self._ring_extent(i), self.controls.planetAppearance(i))
                     for i in range(self.controls.windowCount))
         if key == self._viewport_key or self._dragging:
             return
@@ -511,7 +554,7 @@ class ControlBall(QPushButton):
         offset = position - subject_position
         return hypot(offset.x(), offset.y()) < radius + subject_radius
 
-    def _closeup_bodies(self, bodies, positions, focus_radius, weights):
+    def _closeup_bodies(self, bodies, positions, focus_radius, weights, zoom, roll):
         strength = sum(weights.values())
         if not strength:
             self._starfield.set_view(0., 0., 0., 0.)
@@ -522,15 +565,18 @@ class ControlBall(QPushButton):
         aim_radius = sum(positions[i][1] * weight for i, weight in weights.items()) / strength
         subject = self.focused if self.focused >= 0 else max(weights, key=weights.get)
         subject_position, subject_radius = positions[subject]
-        extent = self._ring_extent(subject)
+        # The overview fits the rings. The cropped surface view can approach the globe.
+        extent = 1 + (self._ring_extent(subject) - 1)*(1 - zoom)
         initial_screen_radius = sum(radius * weights.get(index, 0.)
                                     for _, index, _, _, radius, _, _ in bodies) / strength
-        camera = CloseupCamera(aim, aim_radius, focus_radius, strength,
-                               min(self.width(), self.height()) * .37,
-                               subject_position, subject_radius * extent, initial_screen_radius)
+        view_radius = min(self.width(), self.height()) * .37
+        view_radius += zoom * max(0., 2*focus_radius*extent - view_radius)
+        camera = CloseupCamera(aim, aim_radius, focus_radius*(1 + zoom), strength, view_radius,
+                               subject_position, subject_radius * extent, initial_screen_radius,
+                               focal_radius=focus_radius)
         cx, cy, cz = camera.position
         self._starfield.set_view(strength, cx/AU_IN_EARTH_RADII, cy/AU_IN_EARTH_RADII,
-                                cz/AU_IN_EARTH_RADII)
+                                cz/AU_IN_EARTH_RADII, roll)
 
         result = []
         limit = min(self.width(), self.height()) * .68
@@ -578,18 +624,24 @@ class ControlBall(QPushButton):
         star_radius = self._star_radius(overview)
         _, radii, axes, _ = self._planet_layout(overview)
         count = len(axes)
+        appearances = [self.controls.planetAppearance(i) or (1, 0) for i in range(count)]
         camera = self._camera
         brightness = self._appearance["brightness"] / 100
         shadow_light = self._appearance["shadowLight"] / 100
         gpu_layer = self._gpu_layer if self.isVisible() else None
         approach = flight_progress(e)
+        zoom = approach * flight_progress(self._surface_progress)
+        surface_only = zoom > .995 and 0 <= self.focused < count
         weights = {i: approach*weight for i, weight in self._flight_weights.items()
                    if 0 <= i < count and approach*weight > .001}
         flight_weight = sum(weights.values())
-        bodies = [(0., -1, 0., 0., star_radius, (0., 0., 1.), 1.)]
+        roll = flight_weight * orbit_axis_roll(count)
+        rotation = cos(roll), sin(roll)
+        bodies = [] if surface_only else [(0., -1, 0., 0., star_radius, (0., 0., 1.), 1.)]
         physical_positions = {-1: ((0., 0., 0.), PHYSICAL_STAR_RADIUS)}
         selection_orbit = None
-        for i in range(count):
+        indices = (self.focused,) if surface_only else range(count)
+        for i in indices:
             orbit = orbit_for(i)
             axis = axes[i]
             mean = self._orbital_angles[i] if i < len(self._orbital_angles) else .22 + i*2.39996
@@ -602,13 +654,21 @@ class ControlBall(QPushButton):
             if weights:
                 physical_positions[i] = (
                     orbit.position(anomaly, physical_orbit_axis(i)),
-                    physical_planet_radius(i, self.controls.contextTokens(i)),
+                    physical_planet_radius(appearances[i][0], self.controls.contextTokens(i)),
                 )
             if i == self.focused:
                 selection_orbit = orbit, anomaly, axis
             bodies.append((z, i, sx, sy, radius, light, 1.))
 
-        bodies = self._closeup_bodies(bodies, physical_positions, focus_radius, weights)
+        if surface_only:
+            weights = {self.focused: approach}
+        bodies = self._closeup_bodies(bodies, physical_positions, focus_radius, weights, zoom, roll)
+        if roll:
+            bodies = [
+                (depth, i, *roll_xy(x, y, *rotation), radius,
+                 (*roll_xy(light[0], light[1], *rotation), light[2]), opacity)
+                for depth, i, x, y, radius, light, opacity in bodies
+            ]
         protected_target = None
         if weights.get(self.focused, 0.) > .85:
             for depth, i, x, y, radius, _, _ in bodies:
@@ -636,14 +696,16 @@ class ControlBall(QPushButton):
             p.drawEllipse(sun_position, halo, halo)
 
         gpu_orbits = []
-        for i, axis in enumerate(axes):
+        for i, axis in enumerate(axes if not surface_only else ()):
             pen = self._orbit_pen(i)
             color = pen.color()
-            color.setAlpha(round(color.alpha() * (1 - flight_weight)))
+            color.setAlpha(round(color.alpha() * (1 - flight_weight) * (1 - zoom)))
             pen.setColor(color)
             if color.alpha() == 0:
                 continue
             points = self._orbit_path(i, axis, camera)
+            if roll:
+                points = [QPointF(*roll_xy(point.x(), point.y(), *rotation)) for point in points]
             if gpu_layer is None:
                 p.setPen(pen)
                 p.setBrush(Qt.BrushStyle.NoBrush)
@@ -654,11 +716,25 @@ class ControlBall(QPushButton):
                     color=pen.color(), lineWidth=pen.widthF(),
                 ))
 
-        gpu_frame = ([dict(texture=self._texture_key(i), terrestrial=float(i >= 0 and i % 4 == 0))
+        gpu_frame = ([dict(texture=self._texture_key(i), terrestrial=float(i >= 0 and appearances[i][0] == 1))
                       for i in range(-1, count)] if gpu_layer is not None else [])
         weather_drift, cirrus_drift, weather_evolution = earth_weather_phases(self._spin_time)
         self.targets.clear()
+        self._surface_hit_clip = None
         for draw_order, (depth, i, x, y, radius, light, opacity) in enumerate(sorted(bodies)):
+            crop = None
+            if zoom and i == self.focused:
+                # Frame the right side of the globe just left of the inspection center.
+                x -= .78*radius*zoom
+                margin = radius*(3 - 2.09*zoom)
+                left = x - radius*(3 - 3.14*zoom)
+                right = x + radius*(3 - 1.06*zoom)
+                crop = QRectF(left, y-margin, right-left, 2*margin)
+                self._surface_hit_clip = crop.translated(center)
+            elif zoom:
+                opacity *= 1 - zoom
+            if opacity <= .005:
+                continue
             position = center + QPointF(x, y)
             screen_radius = radius
             ring = self._ring(i) if i >= 0 else None
@@ -672,14 +748,19 @@ class ControlBall(QPushButton):
                 if not QRectF(-margin, -margin, self.width()+2*margin,
                               self.height()+2*margin).contains(position):
                     continue
-            kind = 0 if i < 0 else 1 + i % 4
+            kind, seed = (0, 0) if i < 0 else appearances[i]
             conversation_id = self.controls.conversationId(i) if i >= 0 else None
             spin_rate = .055 if i < 0 else tau / spin_period_for_conversation(conversation_id, kind)
             spin = self._spin_time * spin_rate + kind
-            tilt, axial_tip = axis = spin_axis_for_conversation(conversation_id) if i >= 0 else (.13, .12)
+            tilt, axial_tip = spin_axis_for_conversation(conversation_id, i) if i >= 0 else (.13, .12)
+            tilt -= roll
+            axis = tilt, axial_tip
+            if crop is not None:
+                p.save()
+                p.setClipRect(crop)
             p.setOpacity(opacity)
             if gpu_layer is None:
-                image, extent = sphere(kind, radius, self.devicePixelRatioF(), light, spin, i + 1,
+                image, extent = sphere(kind, radius, self.devicePixelRatioF(), light, spin, seed,
                                        brightness=brightness, shadow_light=shadow_light, ring=ring,
                                        spin_axis=axis)
                 p.drawImage(QRectF(x-extent, y-extent, 2*extent, 2*extent), image)
@@ -701,7 +782,7 @@ class ControlBall(QPushButton):
                 if kind == 1:
                     storms = {
                         f"storm{index}": QVector4D(*state)
-                        for index, state in enumerate(earth_storm_motion(self._spin_time, i + 1))
+                        for index, state in enumerate(earth_storm_motion(self._spin_time, seed))
                     }
                 gpu_frame[i + 1] = dict(
                     px=position.x()-extent, py=position.y()-extent, diameter=2*extent, alpha=opacity,
@@ -713,9 +794,11 @@ class ControlBall(QPushButton):
                     texture=gpu_frame[i + 1]["texture"], kind=kind,
                     weatherDrift=weather_drift, cirrusDrift=cirrus_drift,
                     weatherEvolution=weather_evolution,
-                    stormOrigin=earth_storm_origin(i + 1) if kind else 0.,
+                    stormOrigin=earth_storm_origin(seed) if kind else 0.,
                     terrestrial=float(kind == 1), detailLevel=float(detail), **storms, **ring_parameters,
                 )
+                if crop is not None:
+                    gpu_frame[i + 1]["crop"] = self._surface_hit_clip
                 # A nearly transparent disc keeps native click and drag targets.
                 p.setPen(Qt.PenStyle.NoPen)
                 p.setBrush(QColor(0, 0, 0, 1))
@@ -724,7 +807,9 @@ class ControlBall(QPushButton):
             if aurora_opacity > 0:
                 self._draw_aurora(p, x, y, radius, conversation_id, aurora_opacity, axis)
             self.targets.append((position, screen_radius, i))
-            if i == self.focused and e > .5:
+            if crop is not None:
+                p.restore()
+            if i == self.focused and e > .5 and zoom < .02:
                 pen = self._selection_pen()
                 p.setPen(pen)
                 p.setBrush(Qt.BrushStyle.NoBrush)
@@ -740,6 +825,7 @@ class ControlBall(QPushButton):
                         for _ in range(14):
                             step = (low + high) / 2
                             px, py, _ = project(*orbit.position(anomaly + direction*step, axis), camera)
+                            px, py = roll_xy(px, py, *rotation)
                             if hypot(px - x, py - y) < frame_radius:
                                 low = step
                             else:
@@ -750,11 +836,11 @@ class ControlBall(QPushButton):
                 for angle in angles:
                     p.drawArc(bounds, round(angle*16)-350, 700)
         p.restore()
-        if e > .40:
-            label = f"会话 {self.focused + 1} / {count}" if self.focused >= 0 else "恒星 · 点击新建会话"
+        if e > .40 and zoom < .995:
+            label = f"会话 {self.focused + 1} / {count}" if self.focused >= 0 else "恒星 · 双击新建会话"
             width = p.fontMetrics().horizontalAdvance(label) + 22
             bounds = QRectF(-width/2, 83, width, 24)
-            p.setOpacity((e-.40)/.60)
+            p.setOpacity((e-.40)/.60 * (1 - zoom))
             p.setPen(QPen(QColor(204, 177, 138, 60), .8))
             p.setBrush(QColor(19, 22, 29, 213))
             p.drawRoundedRect(bounds, 12, 12)
@@ -835,17 +921,42 @@ class ControlBall(QPushButton):
         count = self.controls.windowCount
         wheel = event.angleDelta().y()
         if count and wheel and (self._hover_anchor is not None or self._appearance_preview == 1.):
+            if self._surface_active:
+                self._surface_active = False
+                event.accept()
+                return
             step = 1 if wheel < 0 else -1
-            self.focused = (self.focused + 1 + step) % (count + 1) - 1
             self._preload_direction = step
-            self._saved_focus = ""
-            identifier = self.controls.conversationId(self.focused) if self.focused >= 0 else ""
-            self._appearance_settings.setValue("focusConversation", identifier or "")
-            self._schedule_detail_preload(immediate=True)
-            self.update()
+            self._select_focus((self.focused + 1 + step) % (count + 1) - 1)
             event.accept()
             return
         event.ignore()
+
+    def _select_focus(self, index):
+        if self.focused != index:
+            self._surface_progress = 0.
+            self._surface_active = False
+            self._inspection_index = None
+            self.controls.dismissPreview()
+        self.focused = index
+        self._saved_focus = ""
+        identifier = self.controls.conversationId(index) if index >= 0 else ""
+        self._appearance_settings.setValue("focusConversation", identifier or "")
+        self._schedule_detail_preload(immediate=True)
+        self.update()
+
+    def _planet_bounds(self, index):
+        for center, radius, target in self.targets:
+            if target == index:
+                multiplier = max(1.05, self._ring_extent(index))
+                if self.controls.planetAuroraOpacity(index) > 0:
+                    multiplier = max(multiplier, 1 + AURORA_MAX_HEIGHT)
+                extent = radius*multiplier
+                local = QRectF(center.x()-extent, center.y()-extent, 2*extent, 2*extent)
+                if target == self.focused and self._surface_hit_clip is not None:
+                    local = local.intersected(self._surface_hit_clip)
+                return QRect(self.mapToGlobal(local.topLeft().toPoint()), local.size().toSize())
+        return None
 
     def _refresh_tooltip(self):
         shortcut = "Alt+Shift+W 新建窗口" if self.shortcut_available else "Alt+Shift+W 注册失败"
@@ -858,7 +969,15 @@ class ControlBall(QPushButton):
             self._press_position = event.globalPosition().toPoint()
             self._start_position = self.pos()
             self._dragging = False
+            self._sun_double_click = False
         super().mousePressEvent(event)
+
+    def mouseDoubleClickEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.mousePressEvent(event)
+            self._sun_double_click = self._last_click_was_sun and self._body_at(event.position()) == -1
+            return
+        super().mouseDoubleClickEvent(event)
 
     def mouseMoveEvent(self, event):
         if self._press_position is None or not event.buttons() & Qt.MouseButton.LeftButton:
@@ -876,20 +995,18 @@ class ControlBall(QPushButton):
     def mouseReleaseEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
             self._press_position = None
+            double_click, self._sun_double_click = self._sun_double_click, False
+            self.setDown(False)
             if self._dragging:
                 self._dragging = False
-                event.accept()
-                return
-            index = self._body_at(event.position())
-            if index is not None:
-                self.setDown(False)
-                if index < 0:
+                self._last_click_was_sun = False
+            else:
+                index = self._body_at(event.position())
+                self._last_click_was_sun = index == -1 and not double_click
+                if index == -1 and double_click:
                     self.controls.openNew()
-                else:
+                elif index is not None and index >= 0:
                     self.controls.openWindow(index)
-                event.accept()
-                return
-            self.setDown(False)
             event.accept()
             return
         super().mouseReleaseEvent(event)
@@ -898,10 +1015,30 @@ class ControlBall(QPushButton):
         menu = QMenu(self)
         index = self._body_at(event.pos())
         if index is not None and index >= 0:
-            action = menu.addAction("删除会话…")
-            action.setEnabled(self.controls.canDeleteWindow(index))
-            if menu.exec(event.globalPos()) is action:
-                self._confirm_delete(index)
+            conversation = self.controls.conversationId(index)
+            remove = menu.addAction("删除")
+            remove.setEnabled(self.controls.canDeleteWindow(index))
+            approach = menu.addAction("前往")
+            self._menu_active = True
+            try:
+                choice = menu.exec(event.globalPos())
+            finally:
+                self._menu_active = False
+                menu.deleteLater()
+            if (choice in (remove, approach) and index < self.controls.windowCount
+                    and self.controls.conversationId(index) == conversation):
+                bounds = self._planet_bounds(index) or QRect(event.globalPos(), event.globalPos())
+                self._hover_anchor = event.globalPos()
+                self._hover_rearm_at = None
+                self._hover_until = monotonic() + .55
+                self._select_focus(index)
+                if choice is approach:
+                    self._surface_active = True
+                else:
+                    self._inspection_index = index
+                    self._inspection_right = self._surface_active
+                    self.controls.confirmDeleteWindow(index, bounds, self.always_on_top,
+                                                      prefer_right=self._inspection_right)
             return
         menu.addAction("打开最近窗口", self.controls.openRecent)
         menu.addAction("新建问答窗", self.controls.openNew)
@@ -911,6 +1048,7 @@ class ControlBall(QPushButton):
         menu.addSeparator()
         menu.addAction("退出", self.controls.quit)
         menu.exec(event.globalPos())
+        menu.deleteLater()
 
     def _open_appearance(self):
         dialog = QDialog(self)
@@ -1013,28 +1151,27 @@ class ControlBall(QPushButton):
         else:
             self._apply_orbit_color(key, original, button)
 
-    def _confirm_delete(self, index):
-        buttons = QMessageBox.StandardButton
-        choice = QMessageBox.question(
-            self, "删除会话", "永久删除这颗行星及其聊天记录？",
-            buttons.Yes | buttons.Cancel, buttons.Cancel,
-        )
-        if choice != buttons.Yes:
-            return
+    def _delete_confirmed(self, index):
         try:
             deleted = self.controls.deleteWindow(index)
         except Exception as error:
-            QMessageBox.warning(self, "删除失败", str(error))
+            self.controls.showDeleteError(index, error)
             return
         if deleted:
             if index < len(self._orbital_angles):
                 self._orbital_angles.pop(index)
             self.targets.clear()
+            self._inspection_index = None
+            self._surface_active = False
+            self._surface_progress = 0.
+            self._surface_hit_clip = None
             if index < self.focused:
                 self.focused -= 1
             elif index == self.focused:
                 self.focused = -1
                 self._appearance_settings.remove("focusConversation")
+            self._flight_target = self.focused
+            self._flight_weights = self._flight_origin = {self.focused: 1.}
             self.update()
         else:
-            QMessageBox.warning(self, "暂时无法删除", "请等待当前回复结束，或先停止生成。")
+            self.controls.showDeleteError(index, "请等待当前回复结束，或先停止生成。")

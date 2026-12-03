@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 
 from flashunstander.cosmic import RING_EXTENT, ring_for_conversation, sphere
-from flashunstander.orbit import orbit_for
+from flashunstander.orbit import orbit_axis_roll, orbit_for
 
 
 def test_planet_rotates_inside_a_silhouette_lit_by_the_star():
@@ -53,22 +53,33 @@ def test_each_planet_material_can_render_a_fixed_ring():
 
 def test_spin_axis_is_seeded_and_sideways_planets_are_rare():
     from flashunstander.cosmic import spin_axis_for_conversation
-    from flashunstander.orbit import MEAN_ORBIT_INCLINATION, MEAN_ORBIT_NODE
 
-    ids = [f"axis-{index}" for index in range(2000)]
-    axes = [spin_axis_for_conversation(identifier) for identifier in ids]
+    planets = [(f"axis-{index}", index % 16) for index in range(2000)]
+    axes = [spin_axis_for_conversation(*planet) for planet in planets]
     spin_axis_for_conversation.cache_clear()
-    assert axes == [spin_axis_for_conversation(identifier) for identifier in ids]
-    reference_tip = MEAN_ORBIT_INCLINATION - math.pi/2
-    obliquities = [
-        math.degrees(math.acos(
-            math.cos(tilt - MEAN_ORBIT_NODE)*math.cos(tip)*math.cos(reference_tip)
-            + math.sin(tip)*math.sin(reference_tip)
-        ))
-        for tilt, tip in axes
-    ]
-    assert all(2 <= angle <= 35 or 86 <= angle <= 103 for angle in obliquities)
+    assert axes == [spin_axis_for_conversation(*planet) for planet in planets]
+    obliquities = []
+    for (_, orbit_index), (tilt, tip) in zip(planets, axes):
+        normal = orbit_for(orbit_index).normal()
+        spin = -math.sin(tilt)*math.cos(tip), math.cos(tilt)*math.cos(tip), math.sin(tip)
+        obliquities.append(math.degrees(math.acos(-sum(a*b for a, b in zip(normal, spin)))))
+    assert all(.5 <= angle <= 30 or 86 <= angle <= 103 for angle in obliquities)
     assert 0.005 < sum(angle >= 86 for angle in obliquities) / len(axes) < 0.02
+
+
+@pytest.mark.parametrize("count", [1, 2, 5, 30])
+def test_closeup_roll_places_the_average_orbit_axis_upright(count):
+    from flashunstander.closeup import roll_xy
+
+    x, y, z = np.mean([orbit_for(index).normal() for index in range(count)], axis=0)
+    for index in range(count):
+        orbit = orbit_for(index)
+        assert np.dot(orbit.normal(), orbit.position(.8, 15.)) == pytest.approx(0.)
+    roll = orbit_axis_roll(count)
+    horizontal, vertical = roll_xy(x, y, math.cos(roll), math.sin(roll))
+    assert abs(roll) <= math.pi/2
+    assert horizontal == pytest.approx(0.)
+    assert abs(vertical) == pytest.approx(math.hypot(x, y))
 
 def test_fixed_axis_closeup_uses_one_projection_for_the_whole_scene():
     from flashunstander.closeup import CloseupCamera
@@ -97,6 +108,18 @@ def test_flight_accelerates_then_brakes_with_continuous_endpoints():
     assert samples[1] < samples[51] - samples[50]
     assert samples[-1] - samples[-2] < samples[51] - samples[50]
     assert flight_progress(.18) == pytest.approx(1 - flight_progress(.82))
+
+
+def test_secondary_closeup_moves_the_camera_and_doubles_the_subject():
+    from flashunstander.closeup import CloseupCamera
+
+    subject = (7400., -2300., 4900.)
+    first = CloseupCamera(subject, 2., 58., 1., 120., subject, 3.66)
+    second = CloseupCamera(subject, 2., 116., 1., 230., subject, 3.66, focal_radius=58.)
+    assert second.focal_pixels == first.focal_pixels
+    assert second.position[2] - subject[2] == pytest.approx((first.position[2] - subject[2])/2)
+    assert second.project(subject, 2.)[3] == pytest.approx(116.)
+    assert second.project(subject, 2.)[4] == first.project(subject, 2.)[4]
 
 
 def test_gpu_full_size_texture_gutters_wrap():

@@ -1,7 +1,7 @@
 """Inclined Kepler ellipses projected into the desktop widget."""
 from dataclasses import dataclass
 from functools import lru_cache
-from math import cos, pi, sin, sqrt
+from math import atan2, cos, pi, sin, sqrt
 
 MEAN_ORBIT_NODE = -.34
 MEAN_ORBIT_INCLINATION = 1.05
@@ -14,6 +14,10 @@ class Orbit:
     sin_node: float
     cos_inclination: float
     sin_inclination: float
+
+    def normal(self):
+        return (self.sin_node*self.sin_inclination, -self.cos_node*self.sin_inclination,
+                self.cos_inclination)
 
     def position(self, anomaly, axis):
         major = axis * (cos(anomaly) - self.eccentricity)
@@ -36,6 +40,19 @@ def orbit_for(index):
     node = MEAN_ORBIT_NODE + .10*sin(2.1*index)
     inclination = MEAN_ORBIT_INCLINATION + .12*cos(1.8*index)
     return Orbit(.055, cos(node), sin(node), cos(inclination), sin(inclination))
+
+
+@lru_cache(maxsize=64)
+def orbit_axis_roll(count):
+    """Camera roll that puts the projected mean orbital axis along screen Y."""
+    normals = (orbit_for(index).normal() for index in range(count))
+    x = y = 0.
+    for nx, ny, _ in normals:
+        x += nx
+        y += ny
+    angle = atan2(x, -y)
+    # Either end of the axis can face up. Take the shorter turn.
+    return (angle + pi/2) % pi - pi/2
 
 
 @dataclass(frozen=True)
@@ -92,10 +109,10 @@ _PHYSICAL_RADII = (1., .53, 11.2, 3.9)
 _PHYSICAL_AXES_AU = (.39, .72, 1.52, 5.20, 9.58, 19.2, 30.1)
 
 
-def physical_planet_radius(index, tokens):
-    material = PLANET_MATERIALS[index % len(PLANET_MATERIALS)]
+def physical_planet_radius(kind, tokens):
+    material = PLANET_MATERIALS[kind - 1]
     growth = planet_radius(tokens, 0, material) / planet_radius(0, 0, material)
-    return _PHYSICAL_RADII[index % len(_PHYSICAL_RADII)] * growth
+    return _PHYSICAL_RADII[kind - 1] * growth
 
 
 def physical_orbit_axis(index):

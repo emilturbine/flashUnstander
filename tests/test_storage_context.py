@@ -69,3 +69,42 @@ def test_image_survives_reopen_and_context(tmp_path):
     context = select_context(store.messages(conversation), "", "more", len)
     assert context.messages[0]["image_url"] == "data:image/png;base64,YQ=="
     store.close()
+
+
+def test_new_planets_draw_and_keep_independent_appearances(tmp_path, monkeypatch):
+    draws = iter((2, 800, 2, 190, 0, 420))
+    monkeypatch.setattr("flashunstander.storage.randbelow", lambda limit: next(draws))
+    path = tmp_path / "planets.db"
+    store = Store(path)
+    first, second, third = (store.create_conversation() for _ in range(3))
+    assert tuple(store.planet_appearance(c) for c in (first, second, third)) == (
+        (3, 801), (3, 191), (1, 421),
+    )
+    store.delete_conversation(first)
+    store.close()
+
+    store = Store(path)
+    assert store.planet_appearance(second) == (3, 191)
+    assert store.planet_appearance(third) == (1, 421)
+    store.close()
+
+
+def test_existing_planets_keep_the_legacy_restore_order(tmp_path):
+    path = tmp_path / "legacy-planets.db"
+    store = Store(path)
+    store.create_conversation()  # Empty conversations were never restored.
+    previous = [store.create_conversation() for _ in range(5)]
+    for identifier in previous:
+        store.add_message(identifier, "user", "Saved conversation")
+    with store.connection:
+        store.connection.execute("ALTER TABLE conversations DROP COLUMN planet_kind")
+        store.connection.execute("ALTER TABLE conversations DROP COLUMN planet_seed")
+    store.close()
+
+    store = Store(path)
+    assert [store.planet_appearance(c) for c in previous] == [(1, 1), (2, 2), (3, 3), (4, 4), (1, 5)]
+    store.delete_conversation(previous[0])
+    store.close()
+    store = Store(path)
+    assert store.planet_appearance(previous[1]) == (2, 2)
+    store.close()

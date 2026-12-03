@@ -2,7 +2,10 @@
 import sqlite3
 import json
 from pathlib import Path
+from secrets import randbelow
 from uuid import uuid4
+
+from .orbit import PLANET_MATERIALS
 
 
 class Store:
@@ -13,7 +16,8 @@ class Store:
         self.connection.executescript("""
             CREATE TABLE IF NOT EXISTS conversations (
                 id TEXT PRIMARY KEY, title TEXT NOT NULL,
-                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                planet_kind INTEGER, planet_seed INTEGER
             );
             CREATE TABLE IF NOT EXISTS messages (
                 sequence INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -39,6 +43,18 @@ class Store:
         if "image_url" not in columns:
             self.connection.execute("ALTER TABLE messages ADD COLUMN image_url TEXT")
             self.connection.commit()
+        columns = {row[1] for row in self.connection.execute("PRAGMA table_info(conversations)")}
+        if "planet_kind" not in columns:
+            with self.connection:
+                self.connection.execute("BEGIN")
+                self.connection.execute("ALTER TABLE conversations ADD COLUMN planet_kind INTEGER")
+                self.connection.execute("ALTER TABLE conversations ADD COLUMN planet_seed INTEGER")
+                # Preserve the old appearance of each conversation in restore order.
+                self.connection.executemany(
+                    "UPDATE conversations SET planet_kind=?, planet_seed=? WHERE id=?",
+                    ((1 + index % len(PLANET_MATERIALS), index + 1, identifier)
+                     for index, identifier in enumerate(self.nonempty_conversations())),
+                )
 
     def close(self):
         self.connection.close()
@@ -61,8 +77,32 @@ class Store:
     def create_conversation(self, title: str = "新会话") -> str:
         identifier = uuid4().hex
         with self.connection:
-            self.connection.execute("INSERT INTO conversations(id,title) VALUES (?,?)", (identifier, title))
+            self.connection.execute(
+                "INSERT INTO conversations(id,title,planet_kind,planet_seed) VALUES (?,?,?,?)",
+                (identifier, title, *self._new_planet_appearance()),
+            )
         return identifier
+
+    @staticmethod
+    def _new_planet_appearance():
+        return 1 + randbelow(len(PLANET_MATERIALS)), 1 + randbelow(2**31 - 1)
+
+    def planet_appearance(self, conversation_id: str) -> tuple[int, int]:
+        row = self.connection.execute(
+            "SELECT planet_kind, planet_seed FROM conversations WHERE id=?", (conversation_id,),
+        ).fetchone()
+        if row is None:
+            raise KeyError(conversation_id)
+        if row["planet_kind"] is not None:
+            return row["planet_kind"], row["planet_seed"]
+        # Pre-migration empty conversations had no planet in the restored scene.
+        appearance = self._new_planet_appearance()
+        with self.connection:
+            self.connection.execute(
+                "UPDATE conversations SET planet_kind=?, planet_seed=? WHERE id=?",
+                (*appearance, conversation_id),
+            )
+        return appearance
 
     def add_message(self, conversation_id: str, role: str, content: str, status: str = "complete", image_url: str | None = None) -> str:
         identifier = uuid4().hex

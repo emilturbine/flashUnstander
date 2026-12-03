@@ -10,7 +10,7 @@ from random import Random
 import numpy as np
 from PySide6.QtGui import QImage
 
-from .orbit import MEAN_ORBIT_INCLINATION, MEAN_ORBIT_NODE
+from .orbit import MEAN_ORBIT_INCLINATION, MEAN_ORBIT_NODE, orbit_for
 
 
 def _smooth(x):
@@ -98,23 +98,29 @@ def spin_period_for_conversation(conversation_id, kind):
 
 
 @lru_cache(maxsize=128)
-def spin_axis_for_conversation(conversation_id):
-    """Stable view-space tilt and tip relative to the system's mean orbit."""
+def spin_axis_for_conversation(conversation_id, orbit_index=None):
+    """Stable view-space tilt and tip relative to the planet's own orbit."""
     rng = Random(f"spin-axis:{conversation_id}")
     if rng.random() < .01:
         obliquity = radians(rng.uniform(86, 103))
         azimuth = rng.uniform(-.22, .22) + rng.choice((0., pi))
     else:
-        obliquity = radians(2 + 33*rng.random()**1.45)
+        obliquity = radians(.5 + 29.5*rng.random()**1.65)
         azimuth = rng.uniform(0, tau)
 
-    plane_y, plane_z = sin(MEAN_ORBIT_INCLINATION), -cos(MEAN_ORBIT_INCLINATION)
+    if orbit_index is None:
+        plane_y, plane_z = sin(MEAN_ORBIT_INCLINATION), -cos(MEAN_ORBIT_INCLINATION)
+        node = MEAN_ORBIT_NODE
+    else:
+        orbit = orbit_for(orbit_index)
+        plane_y, plane_z = orbit.sin_inclination, -orbit.cos_inclination
+        node = atan2(orbit.sin_node, orbit.cos_node)
     lateral = sin(obliquity)
     cross_track = lateral*sin(azimuth)
     x = lateral*cos(azimuth)
     y = plane_y*cos(obliquity) - plane_z*cross_track
     z = plane_z*cos(obliquity) + plane_y*cross_track
-    return atan2(-x, y) + MEAN_ORBIT_NODE, asin(max(-1., min(1., z)))
+    return atan2(-x, y) + node, asin(max(-1., min(1., z)))
 
 
 @lru_cache(maxsize=32)

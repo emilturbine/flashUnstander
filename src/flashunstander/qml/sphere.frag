@@ -281,9 +281,6 @@ vec3 iceAtmosphere(vec2 uv, vec3 normal) {
     float detail = mix(.44, 1.0, detailLevel);
     float vaporEdge = max(.075, .7*fwidth(vapor));
     float cover = smoothstep(.74-vaporEdge, .74+vaporEdge, vapor) * mix(.18, .48, activity) * detail;
-    float shadow = sharpCloudShadow(iceVapor(cloudShadowUv(normal)), .74);
-    color *= 1.0 - (.18 + .04*detailLevel)*shadow*activity*detail*smoothstep(0.0, .23, dot(normal, light));
-
     vec2 center = vec2(.57 + stormOrigin + .083*sin(phase), .64 + .024*cos(phase));
     float presence = activity * (.37 + .24*sin(phase + 1.1)) * detail;
     color = ovalVortex(color, uv, center, vec2(.057, .064), phase, presence, grain,
@@ -448,11 +445,8 @@ void main() {
             vec3 polarTint = materialKind > 3.5 ? vec3(.38, .60, .72) : vec3(.65, .51, .40);
             vec3 cap = mix(polarTint, polarCloud, .62);
             if (materialKind > 3.5) {
-                vec2 shadowPatch = polarPatch(cloudShadowUv(normal), weatherDrift, weatherEvolution);
-                float vapor = sharpCloudShadow(sampleWrapped(surface, shadowPatch).b, .74);
                 vec2 vaporPatch = polarPatch(visibleCloudUv(xy, cloudRadius()), weatherDrift, weatherEvolution);
                 cap += .10*(sampleWrapped(surface, vaporPatch).b - polarCloud.b);
-                cap *= 1.0 - .12*vapor*smoothstep(0.0, .23, dot(normal, light));
             }
             material = mix(material, cap, polarWeight(uv));
         }
@@ -519,10 +513,10 @@ void main() {
                 vec3 reliefNormal = raisedTerrainNormal(normal, reliefData.rg, mix(.50, .72, detailLevel));
                 float reliefLight = clamp((dot(reliefNormal, light) - incidence)*1.25, -.21, .18);
                 color *= 1.0 + reliefLight*dryLand*daylight*weatherReady;
-                float shadow = lowerWeather(cloudShadowUv(normal));
-                float cloudShadow = sharpCloudShadow(shadow, .47);
+                float groundShadow = sharpCloudShadow(lowerWeather(cloudShadowUv(normal)), .47);
+                float groundSun = 1.0 - mix(.38, .52, detailLevel)*groundShadow*weatherReady;
                 float directFraction = direct / max(.001, shadowLight + direct);
-                color *= 1.0 - mix(.38, .52, detailLevel)*cloudShadow*directFraction*weatherReady;
+                color *= mix(1.0, groundSun, directFraction);
 
                 // Keep blue water in the diffuse pass; add directional glint
                 // and grazing reflection rather than a broad white hotspot.
@@ -538,21 +532,19 @@ void main() {
                 float sharpGlint = .34 * pow(angle, 91.0);
                 float fresnel = .024 + .18 * pow(1.0-z, 5.0);
                 float riverWater = reliefData.b*terrainReady;
-                float clearWater = max(ocean, .68*riverWater) * daylight * sunVisibility * (1.0-.86*cloud) * weatherReady;
-                color += (vec3(0.88, 0.81, 0.66) * (broadGlint + sharpGlint)
+                float clearWater = max(ocean, .68*riverWater) * daylight * sunVisibility * weatherReady;
+                color += (vec3(0.88, 0.81, 0.66) * (broadGlint + sharpGlint) * groundSun
                           + vec3(0.20, 0.38, 0.57) * fresnel) * clearWater;
 
                 float cloudAA = min(.055, .48 * fwidth(cloud));
                 float cloudBody = smoothstep(.07-cloudAA, .87+cloudAA, cloud);
-                float cover = (1.0 - (1.0-.75*cloudBody) * (1.0-.28*cirrus)) * weatherReady;
+                float cover = (1.0 - (1.0-.92*cloudBody) * (1.0-.28*cirrus)) * weatherReady;
                 float cloudIncidence = dot(vec3(shell, shellZ), light);
                 float cloudFeather = max(.001, 1.75 * fwidth(cloudIncidence));
                 float cloudDay = smoothstep(-cloudFeather, cloudFeather, cloudIncidence);
                 float cloudSun = ringSunlight(vec3(shell, shellZ)*cloudRadius(), plane);
                 float cloudLight = mix(.23, .51 + .49*pow(max(0.0, cloudIncidence), .48), cloudDay*cloudSun);
-                float raisedEdge = clamp(cloud - shadow, -.27, .25);
-                vec3 cloudColor = vec3(0.83, 0.90, 0.96)
-                               * (cloudLight + .45*raisedEdge*cloudDay*cloudSun);
+                vec3 cloudColor = vec3(0.83, 0.90, 0.96) * cloudLight;
                 color = mix(color, cloudColor, cover);
             }
             vec3 air = vec3(0.22, 0.56, 0.93);

@@ -1,11 +1,12 @@
 """A translucent, non-interactive star field behind the launcher."""
-from math import ceil, hypot, sin
+from math import ceil, cos, hypot, sin
 from random import Random
-from time import monotonic
 
 from PySide6.QtCore import QPointF, Qt
 from PySide6.QtGui import QColor, QPainter, QPen, QPixmap, QRadialGradient
 from PySide6.QtWidgets import QWidget
+
+from .closeup import roll_xy
 
 
 class Starfield(QWidget):
@@ -17,7 +18,9 @@ class Starfield(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
         self.opacity = opacity
-        self._view = (0., 0., 0., 0.)
+        self.animation_time = 0.
+        self._view = (0., 0., 0., 0., 0.)
+        self._roll = (1., 0.)
         self._static_view = self._view
         self._static_key = None
         self._static_background = None
@@ -46,22 +49,23 @@ class Starfield(QWidget):
             x = (i - 6) / 8
             self.dust.append((x, -.36*x + rng.uniform(-.1, .1), rng.uniform(.09, .22)))
 
-    def set_view(self, strength, x, y, z):
-        view = (strength, x*strength, y*strength, z*strength)
+    def set_view(self, strength, x, y, z, roll=0.):
+        view = (strength, x*strength, y*strength, z*strength, roll)
         if view != self._view:
             self._view = view
+            self._roll = cos(roll), sin(roll)
             self.update()
 
     def _project(self, x, y, distance):
-        strength, cx, cy, cz = self._view
+        strength, cx, cy, cz, _ = self._view
         factor = (1 + .16*strength) / max(distance + cz, distance * .45)
-        return (x*distance - cx)*factor, (y*distance - cy)*factor
+        return roll_xy((x*distance - cx)*factor, (y*distance - cy)*factor, *self._roll)
 
     def _static_layer(self, scale):
         ratio = self.devicePixelRatioF()
         key = (self.width(), self.height(), ratio, self.opacity)
         movement = [abs(a-b) for a, b in zip(self._view, self._static_view)]
-        estimated_pixel_delta = scale * (.16*movement[0] + sum(movement[1:])/70)
+        estimated_pixel_delta = scale * (.16*movement[0] + sum(movement[1:4])/70 + movement[4])
         if self._static_key == key and estimated_pixel_delta < .42:
             return self._static_background
 
@@ -104,7 +108,6 @@ class Starfield(QWidget):
         painter.drawPixmap(0, 0, background)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.translate(self.width()/2, self.height()/2)
-        time = monotonic()
         for (x, y, magnitude, fade, phase, color), distance in self._bright_stars:
             x, y = self._project(x, y, distance)
             if self._view[0]:
@@ -112,7 +115,7 @@ class Starfield(QWidget):
             if not fade:
                 continue
             center = QPointF(x*scale, y*scale)
-            pulse = .66 + .34*sin(time*(.9 + magnitude) + phase)
+            pulse = .66 + .34*sin(self.animation_time*(.9 + magnitude) + phase)
             alpha = min(255, round((54 + 201*magnitude)*fade*pulse*self.opacity))
             painter.setPen(Qt.PenStyle.NoPen)
             halo = QRadialGradient(center, 5.)

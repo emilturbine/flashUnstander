@@ -2,6 +2,10 @@
 from math import hypot, log
 
 
+def roll_xy(x, y, cosine, sine):
+    return cosine*x + sine*y, -sine*x + cosine*y
+
+
 def flight_progress(progress):
     """Cruise at a steady rate between short, smooth acceleration ramps."""
     progress = max(0., min(1., progress))
@@ -16,14 +20,14 @@ def flight_progress(progress):
 
 class CloseupCamera:
     def __init__(self, aim, target_radius, screen_radius, progress, viewport_radius,
-                 protected_position, protected_radius, initial_screen_radius=None):
-        self.focal_pixels = 8 * screen_radius
+                 protected_position, protected_radius, initial_screen_radius=None, *, focal_radius=None):
+        self.focal_pixels = 8 * (screen_radius if focal_radius is None else focal_radius)
         x, y, z = aim
         px, py, pz = protected_position
         fit_depth = (hypot(px - x, py - y) + protected_radius) * self.focal_pixels / viewport_radius
         start_radius = screen_radius / 9 if initial_screen_radius is None else initial_screen_radius
         zoom_ratio = max(1., screen_radius / start_radius)
-        cruise_distance = 8 * target_radius * zoom_ratio**(1 - progress)
+        cruise_distance = self.focal_pixels * target_radius / screen_radius * zoom_ratio**(1 - progress)
         distance = max(cruise_distance, pz - z + max(fit_depth, 2 * protected_radius))
         self.position = (x, y, z + distance)
 

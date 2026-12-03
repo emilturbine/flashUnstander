@@ -159,6 +159,7 @@ class Controller(QObject):
         self.config = runtime.config
         self.loop = runtime.loop
         self.conversation_id = conversation_id
+        self.planet_appearance = None
         self.answer = ""
         self.messages = []
         self.pending_metrics = ""
@@ -185,6 +186,7 @@ class Controller(QObject):
             self.service = self.runtime.service
             store = self.runtime.store
             self.conversation_id = self.conversation_id or store.create_conversation()
+            self.planet_appearance = store.planet_appearance(self.conversation_id)
             messages = store.messages(self.conversation_id, limit=None)
             context = select_context(messages, "", "", count_tokens,
                                      budget=self.config["context_tokens"],

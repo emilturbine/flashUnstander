@@ -12,6 +12,8 @@ ApplicationWindow {
     minimumHeight: 240
     title: "flashUnstander"
     flags: Qt.Window | Qt.FramelessWindowHint
+        | (inspectionPreview ? Qt.WindowDoesNotAcceptFocus : 0)
+        | (inspectionPreview && inspectionTopmost ? Qt.WindowStaysOnTopHint : 0)
     property bool lightTheme: false
     property color foreground: lightTheme ? "#182334" : "#edf1f8"
     property color surface: lightTheme ? "#ffffff" : "#171b24"
@@ -20,8 +22,17 @@ ApplicationWindow {
     palette.highlightedText: "#ffffff"
     color: lightTheme ? "#e9edf4" : "#0d0f14"
     property string imagePath: ""
+    property bool inspectionPreview: false
+    property bool inspectionTopmost: false
+    property bool deleteConfirmation: false
+    property string deleteError: ""
     signal newWindowRequested()
-    onClosing: function(close) { close.accepted = false; window.hide() }
+    signal deleteConfirmed()
+    onClosing: function(close) {
+        close.accepted = false
+        deleteConfirmation = false
+        window.hide()
+    }
 
     component ChatButton: Basic.Button {
         id: button
@@ -132,6 +143,7 @@ ApplicationWindow {
         anchors.fill: parent
         anchors.margins: 10
         spacing: 6
+        visible: !window.deleteConfirmation
         RowLayout {
             Layout.fillWidth: true
             Layout.fillHeight: false
@@ -334,6 +346,43 @@ ApplicationWindow {
             ChatButton { text: "发送"; enabled: !bridge.busy && (prompt.text.trim() !== "" || window.imagePath !== ""); onClicked: window.submitPrompt() }
         }
         Label { text: bridge.status + (bridge.metrics ? "  ·  " + bridge.metrics : ""); color: window.muted; Layout.fillWidth: true; elide: Text.ElideRight }
+    }
+
+    ColumnLayout {
+        anchors.centerIn: parent
+        width: Math.min(parent.width - 40, 340)
+        spacing: 12
+        visible: window.deleteConfirmation
+        Label {
+            text: "删除会话"
+            color: window.foreground
+            font.bold: true
+            font.pixelSize: 18
+        }
+        Label {
+            Layout.fillWidth: true
+            text: "永久删除这颗行星及其聊天记录？"
+            wrapMode: Text.Wrap
+            color: window.foreground
+        }
+        Label {
+            Layout.fillWidth: true
+            visible: text !== ""
+            text: window.deleteError || (bridge.busy ? "请等待当前回复结束，或先停止生成。" : "")
+            color: window.muted
+            wrapMode: Text.Wrap
+        }
+        RowLayout {
+            ChatButton {
+                text: "取消"
+                onClicked: { window.deleteConfirmation = false; window.deleteError = "" }
+            }
+            ChatButton {
+                text: "确认删除"
+                enabled: !bridge.busy
+                onClicked: window.deleteConfirmed()
+            }
+        }
     }
 
     // Only the inner five pixels handle resizing; the surrounding desktop keeps its clicks.

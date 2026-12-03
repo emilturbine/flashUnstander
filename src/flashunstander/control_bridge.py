@@ -6,6 +6,7 @@ from PySide6.QtCore import QObject, Property, Signal, Slot
 class ControlBridge(QObject):
     windowsChanged = Signal()
     conversationDeleted = Signal(str)
+    deleteRequested = Signal(int)
 
     def __init__(self, manager, quit_app, open_settings=None):
         super().__init__()
@@ -13,6 +14,7 @@ class ControlBridge(QObject):
         self._quit_app = quit_app
         self._open_settings = open_settings
         manager.windowsChanged.connect(self.windowsChanged)
+        manager.deleteRequested.connect(self.deleteRequested)
 
     @Property(int, notify=windowsChanged)
     def windowCount(self):
@@ -28,6 +30,9 @@ class ControlBridge(QObject):
     def conversationId(self, index):
         return self._manager.windows[index][3].conversation_id
 
+    def planetAppearance(self, index):
+        return self._manager.windows[index][3].planet_appearance
+
     def contextTokens(self, index):
         return self._manager.windows[index][2].context_tokens
 
@@ -35,9 +40,23 @@ class ControlBridge(QObject):
     def openWindow(self, index):
         if 0 <= index < self.windowCount:
             window = self._manager.windows[index][0]
-            self._manager._show_window(window)
-            window.raise_()
-            window.requestActivate()
+            self._manager.open_window(window)
+
+    def previewWindow(self, index, bounds, topmost, *, prefer_right=False, refresh=True):
+        self._manager.preview_at(index, bounds, topmost, prefer_right=prefer_right, refresh=refresh)
+
+    def dismissPreview(self):
+        self._manager.dismiss_preview()
+
+    def previewGeometry(self):
+        window = self._manager.preview
+        return window.frameGeometry() if window is not None else None
+
+    def confirmDeleteWindow(self, index, bounds, topmost, *, prefer_right=False):
+        self._manager.confirm_delete_at(index, bounds, topmost, prefer_right=prefer_right)
+
+    def showDeleteError(self, index, error):
+        self._manager.windows[index][0].setProperty("deleteError", str(error))
 
     def canDeleteWindow(self, index):
         return 0 <= index < self.windowCount and not self._manager.windows[index][2].busy
